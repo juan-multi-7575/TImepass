@@ -1,26 +1,28 @@
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
 import { BrowserDriver } from '../driver/driver.interface.js';
 import { ExtensionDriver } from '../driver/extension-driver.js';
 import { CdpDriver } from '../driver/cdp-driver.js';
 import { ComponentRegistry } from '../components/registry.js';
-import { PromptInputHandler } from '../components/prompt-input.js';
-import { SendButtonHandler } from '../components/send-button.js';
-import { ModelPickerHandler } from '../components/model-picker.js';
-import { ImageUploaderHandler } from '../components/image-uploader.js';
-import { ResponseStreamerHandler } from '../components/response-streamer.js';
-import { RetryHandler } from './retry-handler.js';
 import { GeminiOptions, GeminiResponse, StreamChunk } from './types.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+/** Reply shape of the inject_and_send / recover_last_response actions. */
+interface SendReply {
+  success: boolean;
+  turnComplete?: boolean;
+  recovered?: boolean;
+  text?: string;
+  chatId?: string;
+  partial?: boolean;
+  error?: string;
+}
+
+const DEFAULT_CHAT_ID = 'https://gemini.google.com/app';
 
 export class GeminiAdapter {
   private driver: BrowserDriver;
   private registry: ComponentRegistry;
-  private retryHandler: RetryHandler;
   private defaultOptions: GeminiOptions;
 
   constructor(options: GeminiOptions = {}) {
@@ -39,18 +41,12 @@ export class GeminiAdapter {
     }
 
     this.registry = new ComponentRegistry();
-    this.registerDefaultComponents();
-    this.retryHandler = new RetryHandler(this.defaultOptions.maxRetries);
   }
 
-  private registerDefaultComponents(): void {
-    this.registry.register(new PromptInputHandler());
-    this.registry.register(new SendButtonHandler());
-    this.registry.register(new ModelPickerHandler());
-    this.registry.register(new ImageUploaderHandler());
-    this.registry.register(new ResponseStreamerHandler());
-  }
-
+  /**
+   * Register a custom component handler. Extension point kept for API
+   * compatibility; the live ask path is driven by the content script.
+   */
   public registerComponent(handler: any): void {
     this.registry.register(handler);
   }
@@ -59,35 +55,146 @@ export class GeminiAdapter {
     await this.driver.connect();
   }
 
+  /**
+   * Send a prompt and wait for the finished answer.
+   *
+   * Settles from whichever arrives first — the action reply or the
+   * `turn_complete` event — and propagates the `partial` flag so a timed-out
+   * answer is never mistaken for a complete one.
+   */
   async ask(prompt: string, options?: GeminiOptions): Promise<GeminiResponse> {
+    return this.stream(prompt, options);
+  }
+
+  /**
+   * Like ask(), but additionally forwards each `stream_delta` to
+   * `options.onChunk` as it arrives. Listeners are registered before the
+   * action is dispatched so deltas emitted during startup are not lost, and
+   * are removed as soon as the turn settles.
+   */
+  async stream(prompt: string, options?: GeminiOptions): Promise<GeminiResponse> {
     const opts = { ...this.defaultOptions, ...options };
 
-    const payload: any = { prompt, model: opts.model, timeoutMs: opts.timeoutMs };
+    const payload: Record<string, unknown> = { prompt, model: opts.model, timeoutMs: opts.timeoutMs };
     if (opts.newChat) {
-      payload.url = 'https://gemini.google.com/app';
+      payload.url = DEFAULT_CHAT_ID;
     }
 
-    const res = await this.driver.executeAction<{
-      success: boolean;
-      turnComplete: boolean;
-      text?: string;
-      chatId?: string;
-      error?: string;
-    }>({
-      action: 'inject_and_send',
-      payload
+    let settled = false;
+    let accumulated = '';
+    let resolveDone!: (response: GeminiResponse) => void;
+    let rejectDone!: (error: Error) => void;
+    const done = new Promise<GeminiResponse>((resolve, reject) => {
+      resolveDone = resolve;
+      rejectDone = reject;
     });
 
-    if (res.success && res.data && res.data.success && res.data.turnComplete) {
-      return {
-        chatId: res.data.chatId || 'https://gemini.google.com/app',
-        text: res.data.text || '',
-        images: []
-      };
+    const canEvents = typeof (this.driver as any).onEvent === 'function';
+    const canUnsubscribe = typeof (this.driver as any).offEvent === 'function';
+
+    const cleanup = () => {
+      if (!canEvents || !canUnsubscribe) return;
+      (this.driver as any).offEvent('stream_delta', onDelta);
+      (this.driver as any).offEvent('turn_complete', onComplete);
+    };
+
+    const finish = (response: GeminiResponse) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveDone(response);
+    };
+
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectDone(error);
+    };
+
+    const onDelta = (data: any) => {
+      if (settled) return;
+      const delta = typeof data?.delta === 'string' ? data.delta : '';
+      accumulated += delta;
+      if (opts.onChunk) {
+        opts.onChunk({ delta, accumulatedText: accumulated } satisfies StreamChunk);
+      }
+    };
+
+    const onComplete = (data: any) => {
+      if (settled) return;
+      finish({
+        chatId: data?.chatId || DEFAULT_CHAT_ID,
+        text: data?.text || accumulated,
+        images: [],
+        partial: data?.partial === true,
+      });
+    };
+
+    // Subscribe BEFORE dispatching: FakeDriver-style relays emit deltas and
+    // turn_complete synchronously while the action is still in flight.
+    if (canEvents) {
+      (this.driver as any).onEvent('stream_delta', onDelta);
+      (this.driver as any).onEvent('turn_complete', onComplete);
     }
 
-    const errMsg = res.error || (res.data && res.data.error) || 'Failed to get Gemini response.';
-    throw new Error(errMsg);
+    // The action reply and the event stream race; first settle wins and the
+    // loser is inert (guarded by `settled` plus the listener cleanup).
+    this.driver.executeAction<SendReply>({
+      action: 'inject_and_send',
+      payload,
+    }).then(
+      (res) => {
+        if (settled) return;
+        const reply = res.data;
+        if (res.success && reply && reply.success && (reply.turnComplete || reply.recovered)) {
+          finish({
+            chatId: reply.chatId || DEFAULT_CHAT_ID,
+            text: reply.text || accumulated,
+            images: [],
+            partial: reply.partial === true,
+          });
+        } else {
+          fail(new Error(res.error || (reply && reply.error) || 'Failed to get Gemini response.'));
+        }
+      },
+      (err) => fail(err instanceof Error ? err : new Error(String(err))),
+    );
+
+    return done;
+  }
+
+  /**
+   * Observe the current response until it stabilises, without typing.
+   * Powers the MCP `browser_observe` tool.
+   */
+  async observe(options?: { timeoutMs?: number; settleMs?: number }): Promise<{ text: string; partial: boolean; chatId: string }> {
+    const res = await this.driver.executeAction<{ success: boolean; text?: string; partial?: boolean; chatId?: string; error?: string }>({
+      action: 'observe_response',
+      payload: {
+        timeoutMs: options?.timeoutMs ?? this.defaultOptions.timeoutMs,
+        settleMs: options?.settleMs,
+      },
+    });
+
+    if (res.success && res.data && res.data.success) {
+      return {
+        text: res.data.text || '',
+        partial: res.data.partial === true,
+        chatId: res.data.chatId || DEFAULT_CHAT_ID,
+      };
+    }
+    throw new Error(res.error || (res.data ? res.data.error : null) || 'Failed to observe response.');
+  }
+
+  /** Navigate the Gemini tab to `url`, creating it if needed. */
+  async navigate(url: string): Promise<{ tabId: number; url?: string }> {
+    const res = await this.driver.executeAction<{ tabId: number; url?: string }>({
+      action: 'tab_navigate',
+      payload: { url },
+    });
+    if (res.success && res.data && res.data.tabId) return res.data;
+    throw new Error(res.error || 'Failed to navigate tab.');
   }
 
   async listHistory(): Promise<{ title: string; url: string }[]> {
@@ -126,14 +233,21 @@ export class GeminiAdapter {
     throw new Error(res.error || 'Failed to capture screenshot from active tab.');
   }
 
-  async dumpDom(selector?: string): Promise<any> {
-    const res = await this.driver.executeAction<{ result: any }>({
+  async dumpDom(selector?: string, maxDepth?: number): Promise<any> {
+    const res = await this.driver.executeAction<any>({
       action: 'dom_dump',
-      payload: { selector } as any
+      payload: { selector, maxDepth }
     });
 
     if (res.success && res.data) {
-      return res.data.result;
+      // The content script wraps the outline in `{ success, result }`; older
+      // builds replied with the outline itself. Unwrap when present, otherwise
+      // pass the payload through instead of returning undefined.
+      const data = res.data;
+      if (data && typeof data === 'object' && 'result' in data) {
+        return data.result;
+      }
+      return data;
     }
     throw new Error(res.error || 'Failed to dump DOM subtree.');
   }
@@ -179,9 +293,9 @@ export class GeminiAdapter {
       throw new Error('uploadFiles requires a non-empty list of file paths.');
     }
     const opts = { ...this.defaultOptions, ...options };
-    const payload: any = { filePaths: files };
+    const payload: any = { filePaths: files, timeoutMs: opts.timeoutMs };
     if (opts.newChat) {
-      payload.url = 'https://gemini.google.com/app';
+      payload.url = DEFAULT_CHAT_ID;
     }
     const res = await this.driver.executeAction<{ success: boolean; error?: string }>({
       action: 'file_upload',
@@ -204,16 +318,18 @@ export class GeminiAdapter {
 
     const opts = { ...this.defaultOptions, ...options };
 
-    // Step 1: Upload files sequentially
+    // Upload sequentially; each upload reply is the verification (the
+    // extension errors loudly when no file input can be found), so there is
+    // no separate post-hoc check that could only ever pass.
     for (const filePath of files) {
       const absolutePath = path.resolve(filePath);
       if (!fs.existsSync(absolutePath)) {
         throw new Error(`File not found: ${absolutePath}`);
       }
 
-      const uploadPayload: any = { filePaths: [absolutePath] };
+      const uploadPayload: any = { filePaths: [absolutePath], timeoutMs: opts.timeoutMs };
       if (opts.newChat) {
-        uploadPayload.url = 'https://gemini.google.com/app';
+        uploadPayload.url = DEFAULT_CHAT_ID;
       }
 
       const uploadRes = await this.driver.executeAction<{ success: boolean; error?: string }>({
@@ -226,16 +342,6 @@ export class GeminiAdapter {
       }
     }
 
-    // Step 2: Verify files are attached (check file input)
-    const verifyRes = await this.driver.executeAction<{ success: boolean; fileInputs: number; error?: string }>({
-      action: 'get_page_info'
-    });
-
-    if (!verifyRes.success || verifyRes.data?.fileInputs === 0) {
-      throw new Error('File upload verification failed: no file inputs found after upload.');
-    }
-
-    // Step 3: Send query with attached files
     return this.ask(query, options);
   }
 

@@ -10,11 +10,11 @@
     "scripting",
     "storage",
     "cookies",
-    "contextMenus",
     "debugger"
   ],
   "host_permissions": [
-    "<all_urls>"
+    "https://gemini.google.com/*",
+    "http://127.0.0.1:9876/*"
   ],
   "background": {
     "service_worker": "background.js"

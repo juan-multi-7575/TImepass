@@ -80,3 +80,50 @@ module.exports = [
     },
   },
 ];
+
+// --- TypeScript sources (src/**) -------------------------------------------
+// Type-aware rules are intentionally NOT enabled here: tsc --noEmit already
+// provides full type checking, and duplicating it in lint doubles the cost.
+// These blocks add syntax-level safety net + unused-variable detection.
+const tseslint = require('typescript-eslint');
+
+module.exports.push(
+  {
+    files: ['src/**/*.ts'],
+    plugins: { '@typescript-eslint': tseslint.plugin },
+    languageOptions: {
+      parser: tseslint.parser,
+      parserOptions: { ecmaVersion: 2022, sourceType: 'module' },
+      globals: { ...globals.node },
+    },
+    rules: {
+      ...js.configs.recommended.rules,
+      // The TS-aware variant replaces the base rule (which misfires on types).
+      'no-unused-vars': 'off',
+      '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_' }],
+      'no-undef': 'off', // tsc already flags undefined identifiers
+      'no-redeclare': 'off',
+      'prefer-const': 'warn',
+      'no-var': 'error',
+      'no-throw-literal': 'error',
+    },
+  },
+  {
+    // dsh-plugin runs on plain Node ESM — no DOM, module sourceType.
+    files: ['dsh-plugin/src/**/*.js'],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: 'module',
+      globals: { ...globals.node },
+    },
+    rules: {
+      ...js.configs.recommended.rules,
+      // ignoreRestSiblings: the `const { a, ...rest } = obj` omit idiom.
+      'no-unused-vars': ['warn', { argsIgnorePattern: '^_', ignoreRestSiblings: true }],
+      'no-undef': 'error',
+      'prefer-const': 'warn',
+      'no-var': 'error',
+      'no-throw-literal': 'error',
+    },
+  },
+);

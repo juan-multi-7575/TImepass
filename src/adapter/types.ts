@@ -19,4 +19,6 @@ export interface GeminiResponse {
   text: string;
   html?: string;
   images?: string[];
+  /** True when the observer timed out before Gemini finished generating. */
+  partial?: boolean;
 }

@@ -92,9 +92,15 @@ async function connectWebSocket() {
     return;
   }
 
-  // Server is active; establish WebSocket connection
+  // Server is active; establish WebSocket connection. When the server was
+  // started with TIMEPASS_WS_TOKEN it requires the same shared secret on the
+  // URL — store it here (chrome.storage.local.timepassWsToken) to match.
   try {
-    const socket = new WebSocket(`ws://127.0.0.1:${WS_PORT}`);
+    const { timepassWsToken } = await chrome.storage.local.get("timepassWsToken");
+    const wsUrl = timepassWsToken
+      ? `ws://127.0.0.1:${WS_PORT}?token=${encodeURIComponent(timepassWsToken)}`
+      : `ws://127.0.0.1:${WS_PORT}`;
+    const socket = new WebSocket(wsUrl);
 
     socket.onopen = () => {
       console.log("[Timepass MV3] Connected to local timepass WebSocket server.");
@@ -141,8 +147,19 @@ async function getOrCreateGeminiTab(targetUrl = "https://gemini.google.com/app")
     tab = await chrome.tabs.create({ url: targetUrl, active: false, pinned: true });
     tab = await waitTabLoaded(tab.id);
   } else {
-    // If background tab was discarded by Chrome, reload it to awake content.js
-    if (tab.discarded || tab.status === "loading") {
+    // An explicit target URL means the caller wants THAT conversation (e.g.
+    // --new-chat asks for /app while the existing tab sits on an old chat
+    // URL). Navigate instead of silently keeping the stale conversation.
+    const wantsNavigation =
+      targetUrl &&
+      tab.url &&
+      normalizeGeminiUrl(tab.url) !== normalizeGeminiUrl(targetUrl);
+
+    if (wantsNavigation) {
+      tab = await chrome.tabs.update(tab.id, { url: targetUrl, active: false });
+      tab = await waitTabLoaded(tab.id);
+    } else if (tab.discarded || tab.status === "loading") {
+      // If background tab was discarded by Chrome, reload it to awake content.js
       if (tab.discarded) {
         await chrome.tabs.reload(tab.id);
       }
@@ -154,6 +171,12 @@ async function getOrCreateGeminiTab(targetUrl = "https://gemini.google.com/app")
   await ensureTabGroup(tab.id);
 
   return tab;
+}
+
+// Strip query/fragment and trailing slash so /app, /app/ and /app?hl=en
+// compare equal — used to decide whether --new-chat must re-navigate.
+function normalizeGeminiUrl(url) {
+  return (url || "").replace(/[?#].*$/, "").replace(/\/+$/, "");
 }
 
 // Wait for a tab to finish loading and commit URL
@@ -198,7 +221,9 @@ const ASYNC_ACTIONS = new Set([
   "type_prompt",
   "inject_and_send",
   "click_send",
-  "stream_response"
+  "stream_response",
+  "observe_response",
+  "recover_last_response"
 ]);
 
 // Helper to send message to tab with retry while content.js initializes
@@ -259,6 +284,30 @@ async function sendMessageWithRetry(tabId, message, maxRetries = 3) {
   throw new Error("Max retries exceeded for tabId: " + tabId);
 }
 
+// Shared shadow-DOM file-input search for file_upload. Previously this
+// expression was copy-pasted three times inside the handler; one definition
+// keeps the three search steps in sync.
+const FIND_FILE_INPUT_EXPR = `
+  (function() {
+    function search(root) {
+      const inputs = root.querySelectorAll('input[type="file"]');
+      if (inputs.length > 0) return inputs[0];
+      const all = root.querySelectorAll('*');
+      for (const el of all) {
+        if (el.shadowRoot) {
+          const found = search(el.shadowRoot);
+          if (found) return found;
+        }
+      }
+      return null;
+    }
+    const input = search(document);
+    if (!input) return null;
+    input.setAttribute('data-timepass-target', 'true');
+    return 'found';
+  })()
+`;
+
 // Handle action dispatch from server to content script
 async function handleServerMessage(message) {
   const { id, action, payload } = message;
@@ -267,12 +316,38 @@ async function handleServerMessage(message) {
   try {
     if (action === "capture_screenshot") {
       tab = await getOrCreateGeminiTab(payload?.url);
-      await chrome.windows.update(tab.windowId, { state: "maximized", focused: true });
-      await chrome.tabs.update(tab.id, { active: true });
-      await new Promise((r) => setTimeout(r, 200));
-      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ id, success: true, response: { dataUrl } }));
+
+      // Capture needs the target window shown, but maximized+focused forever
+      // hijacks the user's window. Remember the prior state, capture, then
+      // put the user's focus/window back.
+      const prevFocus = await chrome.windows.getLastFocused().catch(() => null);
+      const win = await chrome.windows.get(tab.windowId).catch(() => null);
+      const prevState = win && win.state ? win.state : "normal";
+
+      try {
+        if (prevState === "minimized") {
+          await chrome.windows.update(tab.windowId, { state: "normal" });
+        } else if (prevState !== "maximized") {
+          await chrome.windows.update(tab.windowId, { state: "maximized" });
+        }
+        await chrome.windows.update(tab.windowId, { focused: true });
+        await chrome.tabs.update(tab.id, { active: true });
+        await new Promise((r) => setTimeout(r, 200));
+        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ id, success: true, response: { dataUrl } }));
+        }
+      } finally {
+        // Restore the window we found (if it still exists) and hand focus
+        // back to whatever window the user was in before.
+        try {
+          await chrome.windows.update(tab.windowId, { state: prevState });
+        } catch { /* window gone — nothing to restore */ }
+        if (prevFocus && prevFocus.id !== tab.windowId) {
+          try {
+            await chrome.windows.update(prevFocus.id, { focused: true });
+          } catch { /* previous window gone */ }
+        }
       }
       return;
     }
@@ -306,93 +381,66 @@ async function handleServerMessage(message) {
       tab = await getOrCreateGeminiTab(payload?.url);
       const debuggee = { tabId: tab.id };
       let debuggerAttached = false;
-      
-        try {
-          const filePaths = Array.isArray(payload.filePaths)
-            ? payload.filePaths
-            : (payload.filePath ? [payload.filePath] : []);
-          if (filePaths.length === 0) {
-            throw new Error('file_upload requires payload.filePath or payload.filePaths');
-          }
-          
-          // Step 1: Attach debugger
+
+      try {
+        const filePaths = Array.isArray(payload.filePaths)
+          ? payload.filePaths
+          : (payload.filePath ? [payload.filePath] : []);
+        if (filePaths.length === 0) {
+          throw new Error('file_upload requires payload.filePath or payload.filePaths');
+        }
+
+        // Attach the debugger once; every exit path (success, failure, or
+        // throw) detaches through the finally block below.
         try {
           await chrome.debugger.attach(debuggee, "1.3");
           debuggerAttached = true;
         } catch (attachErr) {
           throw new Error('Failed to attach debugger: ' + attachErr.message + '. Make sure Chrome DevTools is closed.', { cause: attachErr });
         }
-        
-        // Step 2: Get document root
+
+        // Step 1: document root for nodeId lookups
         const { root } = await chrome.debugger.sendCommand(debuggee, "DOM.getDocument");
-        
-        // Step 3: Try to find file input via DOM.querySelector (light DOM)
+
+        // Step 2: light-DOM file input
         const { nodeId: lightDomNodeId } = await chrome.debugger.sendCommand(debuggee, "DOM.querySelector", {
           nodeId: root.nodeId,
           selector: 'input[type="file"]'
         });
-        
         if (lightDomNodeId) {
-          // File input found in light DOM, set file directly
           await chrome.debugger.sendCommand(debuggee, "DOM.setFileInputFiles", {
             files: filePaths,
             nodeId: lightDomNodeId
           });
-          await chrome.debugger.detach(debuggee);
-          
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ id, success: true, response: { success: true, result: 'file uploaded (light DOM)' } }));
           }
           return;
         }
-        
-        // Step 4: File input not in light DOM, search shadow DOM via Runtime.evaluate
+
+        // Step 3: shadow-DOM search via the shared expression
         const { result: shadowResult } = await chrome.debugger.sendCommand(debuggee, "Runtime.evaluate", {
-          expression: `
-            (function() {
-              function search(root) {
-                const inputs = root.querySelectorAll('input[type="file"]');
-                if (inputs.length > 0) return inputs[0];
-                const all = root.querySelectorAll('*');
-                for (const el of all) {
-                  if (el.shadowRoot) {
-                    const found = search(el.shadowRoot);
-                    if (found) return found;
-                  }
-                }
-                return null;
-              }
-              const input = search(document);
-              if (!input) return null;
-              input.setAttribute('data-timepass-target', 'true');
-              return 'found';
-            })()
-          `,
+          expression: FIND_FILE_INPUT_EXPR,
           returnByValue: true
         });
-        
         if (shadowResult.value === 'found') {
-          // Found in shadow DOM, now find it via the attribute we set
           const { nodeId: shadowNodeId } = await chrome.debugger.sendCommand(debuggee, "DOM.querySelector", {
             nodeId: root.nodeId,
             selector: 'input[type="file"][data-timepass-target="true"]'
           });
-          
           if (shadowNodeId) {
             await chrome.debugger.sendCommand(debuggee, "DOM.setFileInputFiles", {
               files: filePaths,
               nodeId: shadowNodeId
             });
-            await chrome.debugger.detach(debuggee);
-            
             if (ws && ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ id, success: true, response: { success: true, result: 'file uploaded (shadow DOM)' } }));
             }
             return;
           }
         }
-        
-        // Step 5: File input not found in DOM, click upload button to reveal it
+
+        // Step 4: click "Upload and tools" to reveal the input
         const { result: clickResult } = await chrome.debugger.sendCommand(debuggee, "Runtime.evaluate", {
           expression: `
             (function() {
@@ -404,60 +452,34 @@ async function handleServerMessage(message) {
           `,
           returnByValue: true
         });
-        
         if (clickResult.value !== 'clicked') {
           throw new Error('Upload button not found: ' + clickResult.value);
         }
-        
-        // Step 6: Wait for menu to render
         await new Promise(r => setTimeout(r, 1500));
-        
-        // Step 7: Search for file input again after menu opens
+
+        // Step 5: search again now that the menu is open
         const { result: afterClickResult } = await chrome.debugger.sendCommand(debuggee, "Runtime.evaluate", {
-          expression: `
-            (function() {
-              function search(root) {
-                const inputs = root.querySelectorAll('input[type="file"]');
-                if (inputs.length > 0) return inputs[0];
-                const all = root.querySelectorAll('*');
-                for (const el of all) {
-                  if (el.shadowRoot) {
-                    const found = search(el.shadowRoot);
-                    if (found) return found;
-                  }
-                }
-                return null;
-              }
-              const input = search(document);
-              if (!input) return null;
-              input.setAttribute('data-timepass-target', 'true');
-              return 'found';
-            })()
-          `,
+          expression: FIND_FILE_INPUT_EXPR,
           returnByValue: true
         });
-        
         if (afterClickResult.value === 'found') {
           const { nodeId: afterClickNodeId } = await chrome.debugger.sendCommand(debuggee, "DOM.querySelector", {
             nodeId: root.nodeId,
             selector: 'input[type="file"][data-timepass-target="true"]'
           });
-          
           if (afterClickNodeId) {
             await chrome.debugger.sendCommand(debuggee, "DOM.setFileInputFiles", {
               files: filePaths,
               nodeId: afterClickNodeId
             });
-            await chrome.debugger.detach(debuggee);
-            
             if (ws && ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ id, success: true, response: { success: true, result: 'file uploaded (after click)' } }));
             }
             return;
           }
         }
-        
-        // Step 8: Still not found, try clicking "Upload files" menu item
+
+        // Step 6: click the "Upload files" menu item as a last resort
         await chrome.debugger.sendCommand(debuggee, "Runtime.evaluate", {
           expression: `
             (function() {
@@ -474,67 +496,41 @@ async function handleServerMessage(message) {
           `,
           returnByValue: true
         });
-        
-        // Step 9: Wait for file input to appear
         await new Promise(r => setTimeout(r, 1500));
-        
-        // Step 10: Final search for file input
+
+        // Step 7: final search
         const { result: finalResult } = await chrome.debugger.sendCommand(debuggee, "Runtime.evaluate", {
-          expression: `
-            (function() {
-              function search(root) {
-                const inputs = root.querySelectorAll('input[type="file"]');
-                if (inputs.length > 0) return inputs[0];
-                const all = root.querySelectorAll('*');
-                for (const el of all) {
-                  if (el.shadowRoot) {
-                    const found = search(el.shadowRoot);
-                    if (found) return found;
-                  }
-                }
-                return null;
-              }
-              const input = search(document);
-              if (!input) return null;
-              input.setAttribute('data-timepass-target', 'true');
-              return 'found';
-            })()
-          `,
+          expression: FIND_FILE_INPUT_EXPR,
           returnByValue: true
         });
-        
         if (finalResult.value !== 'found') {
           throw new Error('File input not found after all attempts (light DOM, shadow DOM, button click, menu click)');
         }
-        
+
         const { nodeId: finalNodeId } = await chrome.debugger.sendCommand(debuggee, "DOM.querySelector", {
           nodeId: root.nodeId,
           selector: 'input[type="file"][data-timepass-target="true"]'
         });
-        
         if (!finalNodeId) {
           throw new Error('Could not get nodeId for file input');
         }
-        
+
         await chrome.debugger.sendCommand(debuggee, "DOM.setFileInputFiles", {
           files: filePaths,
           nodeId: finalNodeId
         });
-        
-        // Step 11: Detach debugger
-        await chrome.debugger.detach(debuggee);
-        debuggerAttached = false;
-        
+
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ id, success: true, response: { success: true, result: 'file uploaded (final attempt)' } }));
         }
       } catch (err) {
-        // Detach on error
-        if (debuggerAttached) {
-          try { await chrome.debugger.detach({ tabId: tab.id }); } catch { /* ignore */ }
-        }
+        // Keep the adapter contract: outer success true, inner success false.
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ id, success: true, response: { success: false, error: err.message } }));
+        }
+      } finally {
+        if (debuggerAttached) {
+          try { await chrome.debugger.detach(debuggee); } catch { /* already detached */ }
         }
       }
       return;
@@ -588,6 +584,28 @@ async function handleServerMessage(message) {
       return;
     }
 
+    // Navigate an existing Gemini tab (or create one) instead of always
+    // spawning a fresh tab like tab_create — powers MCP browser_navigate.
+    if (action === "tab_navigate") {
+      const url = payload?.url;
+      if (!url || typeof url !== "string") {
+        throw new Error("tab_navigate requires payload.url");
+      }
+      const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+      let navTab = tabs[0];
+      if (navTab) {
+        navTab = await chrome.tabs.update(navTab.id, { url, active: true });
+      } else {
+        navTab = await chrome.tabs.create({ url, active: true });
+      }
+      navTab = await waitTabLoaded(navTab.id).catch(() => navTab);
+      await ensureTabGroup(navTab.id);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ id, success: true, response: { tabId: navTab.id, url: navTab.url || url } }));
+      }
+      return;
+    }
+
     if (action === "tab_close") {
       const tabId = payload?.tabId;
       if (!tabId) throw new Error("tab_close requires payload.tabId");
@@ -632,6 +650,16 @@ async function handleServerMessage(message) {
       return;
     }
 
+    // One turn at a time: a second prompt while the first is still being
+    // observed would race the composer and clobber activeTurn, leaving the
+    // freeze watchdog watching the wrong turn.
+    if (action === "inject_and_send" && activeTurn && !activeTurn.handled) {
+      const waitingMs = Date.now() - activeTurn.startedAt;
+      throw new Error(
+        `A previous prompt is still awaiting a response (started ${waitingMs}ms ago). Wait for it to finish before sending another.`
+      );
+    }
+
     tab = await getOrCreateGeminiTab(payload?.url);
 
     // Arm the freeze watchdog for the live ask path. Only a confirmed freeze
@@ -644,11 +672,20 @@ async function handleServerMessage(message) {
     // Send action to content script in the Gemini tab with retry
     const response = await sendMessageWithRetry(tab.id, { id, action, payload });
 
+    // The reply means the turn is over even if the turn_complete event was
+    // lost — never leave the guard armed on a stale turn.
+    if (action === "inject_and_send" && activeTurn && activeTurn.id === id) {
+      activeTurn = null;
+    }
+
     // Send result back to server
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ id, success: true, response }));
     }
   } catch (err) {
+    if (activeTurn && activeTurn.id === id) {
+      activeTurn = null;
+    }
     const tabDetails = tab ? `Tab URL: ${tab.url}, Status: ${tab.status}` : "No Tab found";
     console.error(`[Timepass MV3] Action dispatch error. ${tabDetails}. Details:`, err);
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -771,7 +808,40 @@ async function readCookiesForDomain(domain) {
 
 // Cookie Helper: Restore cookies
 async function writeCookies(domain, payload) {
+  if (!Array.isArray(payload) || payload.length === 0) {
+    throw new Error(
+      'cookies:restore requires a non-empty array in payload.cookies — refusing to wipe existing cookies.'
+    );
+  }
+
+  // Validate EVERY cookie BEFORE touching the existing jar: a malformed
+  // entry must not be able to destroy the cookies it fails to replace.
+  payload.forEach((c, i) => {
+    if (!c || typeof c !== "object") {
+      throw new Error(`Invalid cookie at index ${i}: expected an object.`);
+    }
+    if (typeof c.name !== "string" || c.name === "") {
+      throw new Error(`Invalid cookie at index ${i}: "name" must be a non-empty string.`);
+    }
+    if (typeof c.value !== "string") {
+      throw new Error(`Invalid cookie at index ${i}: "value" must be a string.`);
+    }
+    if (typeof c.host !== "string" || !/^https?:\/\//.test(c.host)) {
+      throw new Error(`Invalid cookie at index ${i}: "host" must be an http(s) URL (as exported by cookies-get).`);
+    }
+  });
+
   const existing = await chrome.cookies.getAll({ domain });
+
+  // Single rolling backup per domain (storage.local), taken before the wipe,
+  // so a failed write can be rolled back instead of leaving an empty jar.
+  const backupKey = `cookieBackup:${domain}`;
+  try {
+    await chrome.storage.local.set({ [backupKey]: existing, [`cookieBackup:${domain}:savedAt`]: Date.now() });
+  } catch (err) {
+    console.warn("[Timepass MV3] Could not store cookie backup:", err);
+  }
+
   await Promise.all(
     existing.map(c => chrome.cookies.remove({
       url: `https://${c.domain.replace(/^\./, "")}${c.path}`,
@@ -779,17 +849,47 @@ async function writeCookies(domain, payload) {
     }))
   );
 
-  for (const c of payload) {
-    await chrome.cookies.set({
-      url: c.host,
-      name: c.name,
-      value: c.value,
-      domain: c.domain,
-      path: c.path || "/",
-      secure: c.secure,
-      httpOnly: c.httpOnly,
-      sameSite: c.sameSite,
-      expirationDate: c.expirationDate
-    });
+  const failures = [];
+  for (const [i, c] of payload.entries()) {
+    try {
+      await chrome.cookies.set({
+        url: c.host,
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path || "/",
+        secure: c.secure,
+        httpOnly: c.httpOnly,
+        sameSite: c.sameSite,
+        expirationDate: c.expirationDate
+      });
+    } catch (err) {
+      failures.push(`#${i} ${c.name}: ${err.message}`);
+    }
+  }
+
+  if (failures.length > 0) {
+    // Roll back to the pre-wipe state from the backup.
+    let restored = 0;
+    for (const c of existing) {
+      try {
+        await chrome.cookies.set({
+          url: `https://${c.domain.replace(/^\./, "")}${c.path}`,
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path,
+          secure: c.secure,
+          httpOnly: c.httpOnly,
+          sameSite: c.sameSite,
+          expirationDate: c.expirationDate
+        });
+        restored++;
+      } catch { /* keep rolling back the rest */ }
+    }
+    throw new Error(
+      `Failed to restore ${failures.length} cookie(s): ${failures.join("; ")}. ` +
+      `Rolled back ${restored}/${existing.length} previous cookies from backup.`
+    );
   }
 }

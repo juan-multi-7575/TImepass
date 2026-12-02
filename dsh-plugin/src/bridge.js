@@ -224,7 +224,7 @@ export function createBridge(config) {
         if (!NOT_CONNECTED.test(message)) throw error
         if (Date.now() >= deadline) {
           extensionConnected = false
-          throw new Error(EXTENSION_HINT)
+          throw new Error(EXTENSION_HINT, { cause: error })
         }
         await new Promise(resolve => setTimeout(resolve, PROBE_INTERVAL_MS))
       }
@@ -248,7 +248,7 @@ export function createBridge(config) {
       if (error instanceof Error && NOT_CONNECTED.test(error.message)) {
         extensionConnected = false
         log('extension disconnected')
-        throw new Error(label + ' failed: ' + EXTENSION_HINT)
+        throw new Error(label + ' failed: ' + EXTENSION_HINT, { cause: error })
       }
       throw error
     }
