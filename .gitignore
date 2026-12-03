@@ -45,3 +45,19 @@ Thumbs.db
 
 # Extension files (optional - uncomment if you want to ignore build artifacts)
 # extension/
+
+# Session artifacts and dumps — generated at runtime, may contain cookies,
+# screenshots, and conversation transcripts. Never commit.
+cookies.json
+history.json
+screenshot.png
+dom-tree.json
+response.md
+test-upload.jpg
+test.txt
+shor_algorithm_gemini.md
+.timepass/
+
+# Third-party checkouts and generated analysis output
+analysis-repos/
+analysis-reports/

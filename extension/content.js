@@ -467,7 +467,7 @@ async function observeResponse(config = {}) {
       // rather than the text captured when stability was first noticed.
       const finalText = (el.textContent || '').trim().replace(/^Gemini said\s*/i, '').trim();
       console.log('[Timepass] narrow done via', sawGenerating ? 'stop-button' : 'sample-count', '| stable', stableSamples, '| maxGap', maxGap, '| len', finalText.length);
-      try { chrome.runtime.sendMessage({ type: "turn_complete", text: finalText, partial: false }); } catch (err) { console.warn('[Timepass] Failed to relay turn completion:', err); }
+      try { chrome.runtime.sendMessage({ type: "turn_complete", text: finalText, partial: false, chatId: window.location.href }); } catch (err) { console.warn('[Timepass] Failed to relay turn completion:', err); }
       return { text: finalText, partial: false, reason: sawGenerating ? 'stop-button' : 'sample-count' };
     }
   }
@@ -509,7 +509,7 @@ async function observeResponse(config = {}) {
       await new Promise(r => setTimeout(r, 500));
       const finalSnap = reader.snapshot();
       const finalText = extractor.extract(finalSnap, prevSnap);
-      try { chrome.runtime.sendMessage({ type: "turn_complete", text: finalText, partial: false }); } catch (err) { console.warn('[Timepass] Failed to relay turn completion:', err); }
+      try { chrome.runtime.sendMessage({ type: "turn_complete", text: finalText, partial: false, chatId: window.location.href }); } catch (err) { console.warn('[Timepass] Failed to relay turn completion:', err); }
       return { text: finalText, partial: false, reason: c.reason };
     }
     prevSnap = snap;
@@ -533,7 +533,7 @@ async function observeResponse(config = {}) {
     try { chrome.runtime.sendMessage({ type: "stream_delta", delta, accumulatedText: outcome.text }); } catch (err) { console.warn('[Timepass] Failed to relay stream delta:', err); }
   }
   console.warn('[Timepass] TIMED OUT after ' + timeoutMs + 'ms - returning PARTIAL answer (' + outcome.source + ', ' + outcome.text.length + ' chars)');
-  try { chrome.runtime.sendMessage({ type: "turn_complete", text: outcome.text, partial: true, reason: 'timeout' }); } catch (err) { console.warn('[Timepass] Failed to relay turn completion:', err); }
+  try { chrome.runtime.sendMessage({ type: "turn_complete", text: outcome.text, partial: true, reason: 'timeout', chatId: window.location.href }); } catch (err) { console.warn('[Timepass] Failed to relay turn completion:', err); }
   return { text: outcome.text, partial: true, reason: 'timeout' };
 }
 
@@ -572,7 +572,7 @@ async function recoverLastResponse(timeoutMs = 45000) {
     if (text && stableSamples >= STABLE_SAMPLES && !isGenerating()) {
       const finalText = (pinned.textContent || '').trim().replace(/^Gemini said\s*/i, '').trim();
       console.log('[Timepass] recovered saved response | stable', stableSamples, '| len', finalText.length);
-      try { chrome.runtime.sendMessage({ type: "turn_complete", text: finalText, recovered: true, partial: false }); } catch (err) { console.warn('[Timepass] Failed to relay recovered turn completion:', err); }
+      try { chrome.runtime.sendMessage({ type: "turn_complete", text: finalText, recovered: true, partial: false, chatId: window.location.href }); } catch (err) { console.warn('[Timepass] Failed to relay recovered turn completion:', err); }
       return finalText;
     }
   }
@@ -897,7 +897,15 @@ function findSendButton() {
 
   for (const sel of selectors) {
     const btn = document.querySelector(sel);
-    if (btn) return btn;
+    if (!btn) continue;
+    // Skip disabled send buttons — Gemini disables Send while a turn is
+    // still generating; clicking one is a silent no-op that looks like success.
+    const disabled =
+      btn.disabled === true ||
+      btn.getAttribute("aria-disabled") === "true" ||
+      (btn.closest && btn.closest("[aria-disabled='true'], [disabled]")) ||
+      (btn.matches && btn.matches(":disabled"));
+    if (!disabled) return btn;
   }
   return null;
 }
@@ -1002,6 +1010,28 @@ if (!window.__timepass_listener_registered) {
           sendResponse({ success: true, recovered: true, text, chatId: window.location.href });
         } catch (err) {
           sendResponse({ success: false, recovered: true, error: err.message });
+        }
+      })();
+      return true; // keep message channel open for async
+    }
+
+    // Observe the CURRENT response until it stabilises, without typing.
+    // Powers the MCP browser_observe tool (read-only watch, never sends).
+    if (action === "observe_response") {
+      (async () => {
+        try {
+          const outcome = await observeResponse({
+            settleMs: (payload && payload.settleMs) || 3000,
+            timeoutMs: (payload && payload.timeoutMs) || 60000
+          });
+          sendResponse({
+            success: true,
+            text: outcome.text,
+            partial: outcome.partial === true,
+            chatId: window.location.href
+          });
+        } catch (err) {
+          sendResponse({ success: false, error: err.message });
         }
       })();
       return true; // keep message channel open for async

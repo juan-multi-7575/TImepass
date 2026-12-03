@@ -73,10 +73,9 @@ export function sessionOk(kind) {
  * @param {string} opts.url - The tab URL.
  * @param {boolean} opts.wantNew - Whether the agent asked for a fresh conversation.
  * @param {boolean} opts.opened - Whether this call opened a tab.
- * @param {boolean} opts.ok - Whether an ask may proceed.
  * @returns {string}
  */
-export function sessionGuidance({ kind, url, wantNew, opened, ok }) {
+export function sessionGuidance({ kind, url, wantNew, opened }) {
   if (kind === KIND_NONE) {
     return opened
       ? 'Opened a new Gemini tab (pinned, in the background); it is a fresh conversation. gemini_ask will use it.'
@@ -94,9 +93,8 @@ export function sessionGuidance({ kind, url, wantNew, opened, ok }) {
   }
   // existing
   if (wantNew === true) {
-    return 'You asked for a new chat, but the open tab is an existing conversation (' + url + '). The newChat '
-      + 'flag is not yet wired through to the tab, so it will not navigate. Pass newChat: false to continue this '
-      + 'conversation, or open a new tab yourself and re-check.'
+    return 'You asked for a new chat, but the open tab is an existing conversation (' + url + '). Pass '
+      + 'newChat: true on gemini_ask — it navigates this tab to a fresh conversation instead of continuing it.'
   }
   return 'An existing Gemini conversation is open (' + url + '). Your ask will continue it — if that is not the '
     + 'one the user was looking at, say so before asking.'

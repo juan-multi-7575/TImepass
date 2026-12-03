@@ -18,9 +18,6 @@ export interface DomStats {
   buttons: number;
 }
 
-const CLICKABLE_CANDIDATE_SELECTOR =
-  'button, [role="button"], a[href], input, select, textarea, [contenteditable="true"], [onclick], mat-icon-button, gem-icon-button';
-
 export class DomService {
   static scoreNode(node: Element): { visible: boolean; clickable: boolean; clickScore: number } {
     const rect = node.getBoundingClientRect();

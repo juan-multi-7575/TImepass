@@ -1,6 +1,12 @@
 import { BrowserDriver, ActionPayload, ActionResult } from './driver.interface.js';
-import { getStealthScripts } from './stealth-patcher.js';
 
+/**
+ * Placeholder for the headless CDP driver promised by ADR-0001.
+ *
+ * It deliberately FAILS LOUDLY instead of reporting fake success: a stub that
+ * answers `{ success: true }` for every action would make callers believe a
+ * headless run worked when nothing happened.
+ */
 export class CdpDriver implements BrowserDriver {
   private cdpUrl: string;
 
@@ -9,20 +15,27 @@ export class CdpDriver implements BrowserDriver {
   }
 
   async connect(): Promise<void> {
-    console.log(`[CdpDriver] Connecting via CDP endpoint: ${this.cdpUrl}`);
-    // CDP connection setup
+    throw new Error(
+      `CdpDriver is not implemented (endpoint: ${this.cdpUrl}). ` +
+      `Use driver: 'extension' with the Timepass Chrome extension loaded.`
+    );
   }
 
-  async executeAction<T>(payload: ActionPayload): Promise<ActionResult<T>> {
-    console.log(`[CdpDriver] Executing action: ${payload.action}`);
-    return { success: true, data: undefined };
+  async executeAction<T>(_payload: ActionPayload): Promise<ActionResult<T>> {
+    throw new Error(
+      'CdpDriver is not implemented. Use driver: \'extension\' with the Timepass Chrome extension loaded.'
+    );
   }
 
-  onEvent(event: string, callback: (data: any) => void): void {
-    // CDP event binding
+  onEvent(_event: string, _callback: (data: any) => void): void {
+    // No CDP event stream until the driver is implemented.
+  }
+
+  offEvent(_event: string, _callback: (data: any) => void): void {
+    // No CDP event stream until the driver is implemented.
   }
 
   async close(): Promise<void> {
-    console.log('[CdpDriver] Disconnecting CDP session.');
+    // Nothing to tear down.
   }
 }

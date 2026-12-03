@@ -47,7 +47,7 @@ export class ElementResolver {
 
   resolveFromSelectors(selectors: string[]): Element | null {
     for (const selector of selectors) {
-      let el: Element | null = null;
+      let el: Element | null;
       try {
         el = document.querySelector(selector);
       } catch {
@@ -91,7 +91,7 @@ export class ElementResolver {
   }
 
   private resolveCss(selector: string): ResolutionResult {
-    let el: Element | null = null;
+    let el: Element | null;
     try {
       el = document.querySelector(selector);
     } catch {

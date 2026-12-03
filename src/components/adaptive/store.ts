@@ -193,7 +193,9 @@ export class AdaptiveStore {
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       fs.writeFileSync(this.file, JSON.stringify(this.data));
-    } catch {}
+    } catch {
+      // Best-effort local cache: a failed write must not break the caller.
+    }
   }
 
   save(identifier: string, element: Element): void {

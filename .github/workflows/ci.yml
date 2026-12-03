@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint (extension, src, dsh-plugin)
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build (no test files in dist)
+        run: npm run build
+
+      - name: dsh-plugin typecheck
+        run: npm run dsh:check
+
+      - name: Verify dist stays free of test files
+        run: |
+          if find dist -name '*.test.*' | grep -q .; then
+            echo "Compiled test files leaked into dist:" >&2
+            find dist -name '*.test.*' >&2
+            exit 1
+          fi

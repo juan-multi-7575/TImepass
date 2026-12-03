@@ -1,6 +1,6 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createBridge } from './bridge.js'
-import { BRIDGE_PORT, Config, normalizeConfig } from './config.js'
+import { Config, normalizeConfig } from './config.js'
 import { readJsonFile, writeArtifact } from './lib/artifacts.js'
 import { artifactPath, resolveOutputPath, slugify } from './lib/paths.js'
 import { boundText, formatBytes, summarize } from './lib/text.js'
@@ -27,16 +27,6 @@ const DEFAULT_COOKIE_DOMAIN = 'gemini.google.com'
 
 /** Page used when the bridge opens a tab of its own. */
 const DEFAULT_GEMINI_URL = 'https://gemini.google.com/app'
-
-/**
- * The URL prefix that identifies a conversation page, as opposed to a sign-in,
- * consent, or redirected page.
- *
- * Kept here so the tool code can reference it without importing; the
- * classification itself lives in `lib/session.js`, which is pure and therefore
- * unit-testable.
- */
-const APP_PREFIX = 'https://gemini.google.com/app'
 
 // Re-export the pure session helpers so callers that already import this module
 // can reach them; the definitions and their tests live in lib/session.js.
@@ -227,8 +217,8 @@ function createTools(bridge, config) {
       },
       wantNew: {
         type: 'boolean',
-        description: 'True when the user asked for a fresh conversation. Opens a new tab, because the newChat '
-          + 'flag is not yet wired through to the open tab.',
+        description: 'True when the user asked for a fresh conversation. Opens a dedicated new tab so the ask '
+          + 'lands in a fresh thread (gemini_ask with newChat: true also navigates the open tab).',
       },
     },
     output: {
@@ -276,8 +266,7 @@ function createTools(bridge, config) {
           opened = true
         }
       } else if (wantNew) {
-        // newChat is not wired through to the open tab, so a fresh conversation
-        // needs its own tab. The ask will pick it up as tabs[0].
+        // wantNew: give the ask its own fresh tab to land in.
         await bridge.call('gemini_session', adapter => adapter.createTab(DEFAULT_GEMINI_URL), exec.signal)
         const again = await bridge.call('gemini_session', adapter => adapter.listTabs(), exec.signal)
         const second = Array.isArray(again) ? again : []
@@ -294,7 +283,7 @@ function createTools(bridge, config) {
         tabCount: list.length,
         opened,
         ok,
-        guidance: sessionGuidance({ kind, url, wantNew, opened, ok }),
+        guidance: sessionGuidance({ kind, url, wantNew, opened }),
       }
     },
     presentCall: args => ({

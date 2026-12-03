@@ -1,303 +1,335 @@
 #!/usr/bin/env node
 import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { GeminiAdapter } from './adapter/gemini-adapter.js';
+import { GeminiAdapter, GeminiResponse } from './index.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const VALID_MODELS = ['flash', 'pro', 'thinking'] as const;
+type Model = (typeof VALID_MODELS)[number];
 
-function showUsage() {
+interface CliOptions {
+  model?: Model;
+  newChat?: boolean;
+  timeoutMs?: number;
+}
+
+function printUsage(): void {
   console.log(`
-Usage: timepass <command> [argument] [--model <flash|pro|thinking>] [--new-chat]
+Usage: timepass <command> [arguments]
 
 Commands:
-  ask              Send prompt to Gemini and print the full response
-  stream           Send prompt to Gemini and stream response in real-time
-  history          Read recent conversations list from sidebar
-  select-history   Switch to an existing conversation by title or URL
-  screenshot       Capture and save a PNG screenshot of the active browser viewport
-  dom-dump         Dump serialized JSON DOM node subtree of the active tab
-  cookies-get      Save browser session cookies for a given domain to a JSON file
-  cookies-restore  Restore browser session cookies from a JSON file for a domain
-  test-upload      Run diagnostic flow to locate upload menus and file inputs
-  ask-with-files   Upload one or more files then send a prompt (query first, then file paths)
-  tab-list         List all Gemini tabs
-  tab-create       Create a new Gemini tab (optionally with URL)
-  tab-close        Close a tab by ID
-  tab-switch       Switch to (activate) a tab by ID
-  tab-groups       List all tab groups
-  click-button     Click a button by CSS selector
-  get-page-info    Get page info (URL, title, file inputs, dropzones)
+  ask <prompt>                   Send a prompt to Gemini and print the response.
+  stream <prompt>                Send a prompt and stream the response as it arrives.
+  history                        List conversation history.
+  select-history <title>         Open a specific conversation from history.
+  screenshot                     Capture a PNG screenshot of the active tab.
+  dom-dump [selector]            Dump DOM subtree as indented text.
+  cookies-get <domain>           Read cookies for a domain.
+  cookies-restore <domain> <file> Restore cookies from a JSON file.
+  ask-with-files <query> <file1> [file2...]  Ask with file attachments.
+  file-upload <file>             Upload a file to Gemini.
+  tab-list                       List all open tabs.
+  tab-create <url>               Create a new tab.
+  tab-close <tabId>              Close a tab.
+  tab-switch <tabId>             Switch to a tab.
+  tab-groups                     List tab groups.
+  click-button <selector>        Click a button by selector.
+  get-page-info                  Get page title, URL, and domain.
 
-Options:
-  --model          Select Gemini model (e.g. flash, pro, thinking)
-  --new-chat       Start a fresh Gemini conversation (applies to ask, stream, ask-files)
+Options (place before or after arguments):
+  --model <flash|pro|thinking>   Select Gemini model variant (default: flash).
+  --new-chat                     Open a fresh Gemini conversation.
+  --timeout <ms>                 Timeout budget for a turn (default: 60000).
+  --help, -h, help               Show this help message.
 
-Example:
-  npx timepass ask "What is quantum computing?" --model pro
-  npx timepass stream "Tell me a joke" --model flash
-  npx timepass ask "Hello" --new-chat
-  npx timepass history
-  npx timepass screenshot
-  npx timepass dom-dump "rich-textarea"
-  npx timepass cookies-get gemini.google.com
-  `);
+Examples:
+  timepass ask "What is the capital of France?"
+  timepass ask --model pro --new-chat "Write a haiku about the ocean"
+  timepass stream "Count from one to ten slowly"
+  timepass ask-with-files "Summarize this file" report.pdf
+  timepass screenshot
+`.trim());
+}
+
+function parseCliOptions(args: string[]): { options: CliOptions; positionals: string[] } {
+  const options: CliOptions = {};
+  const positionals: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--model') {
+      const value = args[++i];
+      if (!value || !VALID_MODELS.includes(value as Model)) {
+        console.error(`Invalid model "${value ?? ''}". Valid models: ${VALID_MODELS.join(', ')}`);
+        process.exit(1);
+      }
+      options.model = value as Model;
+    } else if (arg === '--new-chat') {
+      options.newChat = true;
+    } else if (arg === '--timeout') {
+      const value = Number(args[++i]);
+      if (!Number.isFinite(value) || value <= 0) {
+        console.error('Invalid --timeout: expected a positive number of milliseconds.');
+        process.exit(1);
+      }
+      options.timeoutMs = value;
+    } else if (arg === '--help' || arg === '-h') {
+      printUsage();
+      process.exit(0);
+    } else if (arg.startsWith('--')) {
+      console.error(`Unknown option: ${arg}`);
+      printUsage();
+      process.exit(1);
+    } else {
+      positionals.push(arg);
+    }
+  }
+
+  return { options, positionals };
+}
+
+function reportPartial(response: GeminiResponse): void {
+  if (response.partial) {
+    console.error(
+      '[timepass CLI] Warning: response is partial — the observer timed out before Gemini finished.',
+    );
+  }
 }
 
 async function main() {
   const args = process.argv.slice(2);
+
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h' || args[0] === 'help') {
+    printUsage();
+    process.exit(args.length === 0 ? 1 : 0);
+  }
+
   const command = args[0];
-  const argument = args[1];
+  const { options, positionals } = parseCliOptions(args.slice(1));
+  const argument = positionals[0];
 
-  let model: 'flash' | 'pro' | 'thinking' | undefined;
-  const modelIdx = args.indexOf('--model');
-  if (modelIdx !== -1 && args[modelIdx + 1]) {
-    model = args[modelIdx + 1] as any;
-  }
-
-  const newChat = args.includes('--new-chat');
-
-  if (!command) {
-    showUsage();
+  // Validate before connecting: a typo should fail instantly, not after the
+  // bridge's 10s extension-wait.
+  const COMMANDS = new Set([
+    'ask', 'stream', 'history', 'select-history', 'screenshot', 'dom-dump',
+    'cookies-get', 'cookies-restore', 'ask-with-files', 'file-upload',
+    'tab-list', 'tab-create', 'tab-close', 'tab-switch', 'tab-groups',
+    'click-button', 'get-page-info',
+  ]);
+  if (!COMMANDS.has(command)) {
+    console.error(`Unknown command: ${command}`);
+    printUsage();
     process.exit(1);
   }
 
-  if ((command === 'ask' || command === 'stream') && !argument) {
-    console.error(`[timepass CLI] Error: Command '${command}' requires a prompt string.`);
-    showUsage();
-    process.exit(1);
-  }
+  const adapter = new GeminiAdapter({
+    model: options.model ?? 'flash',
+    newChat: options.newChat ?? false,
+    timeoutMs: options.timeoutMs,
+  });
 
-  if (command === 'select-history' && !argument) {
-    console.error(`[timepass CLI] Error: Command 'select-history' requires a title or URL search term.`);
-    showUsage();
-    process.exit(1);
-  }
+  console.log('Connecting to Gemini extension...');
+  await adapter.connect();
 
-  if (command === 'cookies-get' && !argument) {
-    console.error(`[timepass CLI] Error: Command 'cookies-get' requires a domain (e.g., gemini.google.com).`);
-    showUsage();
-    process.exit(1);
-  }
-
-  if (command === 'cookies-restore' && !argument) {
-    console.error(`[timepass CLI] Error: Command 'cookies-restore' requires a domain.`);
-    showUsage();
-    process.exit(1);
-  }
-
-  const adapter = new GeminiAdapter({ model });
-
-  try {
-    console.log(`[timepass CLI] Connecting to Gemini extension...`);
-    await adapter.connect();
-
-    if (command === 'history') {
-      console.log('[timepass CLI] Reading conversation history from sidebar...');
-      const history = await adapter.listHistory();
-      console.log('\nRecent Conversations:');
-      history.forEach((item, index) => {
-        console.log(`  ${index + 1}. [${item.title}] -> ${item.url}`);
-      });
-
-      // Save history list to timepass/history.json
-      const outputPath = path.resolve(__dirname, '../history.json');
-      fs.writeFileSync(outputPath, JSON.stringify(history, null, 2), 'utf-8');
-      console.log(`\n[timepass CLI] History saved to: ${outputPath}`);
-
-    } else if (command === 'select-history') {
-      console.log(`[timepass CLI] Selecting conversation matching: "${argument}"...`);
-      const res = await adapter.selectHistory({ title: argument, url: argument });
-      console.log(`[timepass CLI] Successfully switched to conversation! URL: ${res.url}`);
-
-    } else if (command === 'screenshot') {
-      console.log('[timepass CLI] Capturing screenshot of the active browser viewport...');
-      const dataUrl = await adapter.captureScreenshot();
-      const base64Data = dataUrl.replace(/^data:image\/png;base64,/, "");
-      const outputPath = path.resolve(__dirname, '../screenshot.png');
-      fs.writeFileSync(outputPath, Buffer.from(base64Data, 'base64'));
-      console.log(`[timepass CLI] Screenshot saved successfully: ${outputPath}`);
-
-    } else if (command === 'dom-dump') {
-      console.log(`[timepass CLI] Dumping DOM subtree for selector: "${argument || 'body'}"...`);
-      const tree = await adapter.dumpDom(argument);
-      const outputPath = path.resolve(__dirname, '../dom-tree.json');
-      fs.writeFileSync(outputPath, JSON.stringify(tree, null, 2), 'utf-8');
-      console.log(`[timepass CLI] DOM subtree dumped successfully: ${outputPath}`);
-
-    } else if (command === 'cookies-get') {
-      console.log(`[timepass CLI] Fetching browser session cookies for domain: "${argument}"...`);
-      const cookies = await adapter.getCookies(argument);
-      const outputPath = path.resolve(__dirname, '../cookies.json');
-      fs.writeFileSync(outputPath, JSON.stringify(cookies, null, 2), 'utf-8');
-      console.log(`[timepass CLI] Cookies saved successfully: ${outputPath}`);
-
-    } else if (command === 'cookies-restore') {
-      const fileArg = args[2] || '../cookies.json';
-      const inputPath = path.resolve(__dirname, fileArg);
-      console.log(`[timepass CLI] Restoring cookies for domain "${argument}" from: ${inputPath}...`);
-      if (!fs.existsSync(inputPath)) {
-        throw new Error(`Cookies source file not found at: ${inputPath}`);
-      }
-      const rawData = fs.readFileSync(inputPath, 'utf-8');
-      const cookies = JSON.parse(rawData);
-      await adapter.restoreCookies(argument, cookies);
-      console.log(`[timepass CLI] Cookies successfully restored for domain: ${argument}`);
-
-    } else if (command === 'tab-list') {
-      console.log('[timepass CLI] Listing Gemini tabs...');
-      const tabs = await adapter.listTabs();
-      console.log('[timepass CLI] Tabs:');
-      for (const t of tabs) {
-        console.log(`  [${t.id}] ${t.title} - ${t.url} (active: ${t.active}, group: ${t.groupName || 'none'})`);
-      }
-
-    } else if (command === 'tab-create') {
-      const url = argument || 'https://gemini.google.com/app';
-      console.log('[timepass CLI] Creating new Gemini tab...');
-      const tab = await adapter.createTab(url);
-      console.log(`[timepass CLI] Tab created: ${tab.tabId} - ${tab.url}`);
-
-    } else if (command === 'tab-close') {
+  switch (command) {
+    case 'ask': {
       if (!argument) {
-        throw new Error("Command 'tab-close' requires a tab ID argument.");
-      }
-      const tabId = parseInt(argument, 10);
-      console.log(`[timepass CLI] Closing tab ${tabId}...`);
-      await adapter.closeTab(tabId);
-      console.log('[timepass CLI] Tab closed.');
-
-    } else if (command === 'tab-switch') {
-      if (!argument) {
-        throw new Error("Command 'tab-switch' requires a tab ID argument.");
-      }
-      const tabId = parseInt(argument, 10);
-      console.log(`[timepass CLI] Switching to tab ${tabId}...`);
-      await adapter.switchTab(tabId);
-      console.log('[timepass CLI] Tab switched.');
-
-    } else if (command === 'tab-groups') {
-      console.log('[timepass CLI] Listing tab groups...');
-      const groups = await adapter.listGroups();
-      console.log('[timepass CLI] Groups:');
-      for (const g of groups) {
-        console.log(`  [${g.id}] ${g.title} (color: ${g.color}, collapsed: ${g.collapsed})`);
+        console.error('Error: please provide a prompt. Example: timepass ask "What is TypeScript?"');
+        process.exit(1);
       }
 
-    } else if (command === 'click-button') {
-      if (!argument) {
-        throw new Error("Command 'click-button' requires a CSS selector argument.");
-      }
-      console.log('[timepass CLI] Clicking button: ' + argument);
-      const result = await adapter.clickButton(argument);
-      console.log('[timepass CLI] Result: ' + JSON.stringify(result));
-
-    } else if (command === 'get-page-info') {
-      console.log('[timepass CLI] Getting page info...');
-      const info = await adapter.getPageInfo();
-      console.log('[timepass CLI] Page info:');
-      console.log('  URL: ' + info.url);
-      console.log('  Title: ' + info.title);
-      console.log('  File inputs: ' + info.fileInputs);
-      console.log('  Dropzones: ' + info.dropzones);
-      console.log('  Buttons: ' + info.buttons);
-
-    } else if (command === 'file-upload') {
-      if (!argument) {
-        throw new Error("Command 'file-upload' requires a filepath argument.");
-      }
-      const filePath = path.resolve(process.cwd(), argument);
-      if (!fs.existsSync(filePath)) {
-        throw new Error(`File not found at: ${filePath}`);
-      }
-      console.log(`[timepass CLI] Uploading file: ${filePath}...`);
-      await adapter.uploadFile({ filePath });
-      console.log('[timepass CLI] File upload complete!');
-
-    } else if (command === 'ask-with-files') {
-      if (!argument) {
-        throw new Error("Command 'ask-with-files' requires a query string as the first argument, followed by one or more file paths.");
-      }
-      const query = argument;
-      const filePaths = args.slice(2).map((p) => path.resolve(process.cwd(), p));
-      if (filePaths.length === 0) {
-        throw new Error("Command 'ask-with-files' requires at least one file path argument.");
-      }
-      for (const fp of filePaths) {
-        if (!fs.existsSync(fp)) {
-          throw new Error(`File not found at: ${fp}`);
-        }
-      }
-      console.log(`[timepass CLI] Uploading ${filePaths.length} file(s) to Gemini...`);
-      const response = await adapter.askWithFiles(query, filePaths, { model, newChat });
-      console.log(`\nResponse:\n${response.text}`);
-      const outputPath = path.resolve(__dirname, '../response.md');
-      fs.writeFileSync(outputPath, response.text, 'utf-8');
-      console.log(`[timepass CLI] Response successfully saved to: ${outputPath}`);
-
-    } else {
-      let finalResponseText = '';
-      let images: string[] = [];
-      const prompt = argument;
-
-      if (command === 'stream') {
-        console.log(`[timepass CLI] Sending prompt: "${prompt}"\n---`);
-        const response = await adapter.ask(prompt, {
-          model,
-          newChat,
-          onChunk: (chunk) => {
-            process.stdout.write(chunk.delta);
-          }
-        });
-        console.log('\n--- Done.');
-        finalResponseText = response.text;
-        images = response.images || [];
-      } else if (command === 'ask') {
-        console.log(`[timepass CLI] Sending prompt: "${prompt}"...`);
-        const response = await adapter.ask(prompt, { model, newChat });
-        console.log(`\nResponse:\n${response.text}`);
-        finalResponseText = response.text;
-        images = response.images || [];
-      }
-
-      if (images.length > 0) {
-        console.log('\n[timepass CLI] Generated/Extracted Images:');
-        images.forEach((img, idx) => {
-          console.log(`  ${idx + 1}: ${img}`);
-          finalResponseText += `\n\n![Generated Image ${idx + 1}](${img})`;
-        });
-      }
-
-      // Save output to response.md
-      const outputPath = path.resolve(__dirname, '../response.md');
-      fs.writeFileSync(outputPath, finalResponseText, 'utf-8');
-      console.log(`[timepass CLI] Response successfully saved to: ${outputPath}`);
+      const response = await adapter.ask(argument);
+      reportPartial(response);
+      console.log(response.text);
+      fs.writeFileSync('response.md', response.text, 'utf-8');
+      break;
     }
 
-    await adapter.close();
-    process.exit(0);
-  } catch (err: any) {
-    console.error(`[timepass CLI] Error: ${err.message}`);
-    await adapter.close();
-    process.exit(1);
+    case 'stream': {
+      if (!argument) {
+        console.error('Error: please provide a prompt. Example: timepass stream "Write a poem"');
+        process.exit(1);
+      }
+
+      const response = await adapter.stream(argument, {
+        onChunk: (chunk) => process.stdout.write(chunk.delta),
+      });
+      process.stdout.write('\n');
+      reportPartial(response);
+      fs.writeFileSync('response.md', response.text, 'utf-8');
+      break;
+    }
+
+    case 'history': {
+      const history = await adapter.listHistory();
+      console.log('\nRecent conversations:');
+      history.forEach((item, index) => {
+        console.log(`${index + 1}. ${item.title} - ${item.url}`);
+      });
+      if (history.length === 0) {
+        console.log('(No conversations found in sidebar)');
+      }
+      fs.writeFileSync('history.json', JSON.stringify(history, null, 2), 'utf-8');
+      break;
+    }
+
+    case 'select-history': {
+      if (!argument) {
+        console.error('Error: please provide a conversation title to select.');
+        console.log('Example: timepass select-history "My Conversation Title"');
+        process.exit(1);
+      }
+      await adapter.selectHistory({ title: argument });
+      console.log(`Selected conversation: "${argument}"`);
+      break;
+    }
+
+    case 'screenshot': {
+      const dataUrl = await adapter.captureScreenshot();
+      const outputPath = 'screenshot.png';
+      const base64Data = dataUrl.replace(/^data:image\/png;base64,/, '');
+      fs.writeFileSync(outputPath, base64Data, 'base64');
+      console.log(`Screenshot saved: ${outputPath}`);
+      break;
+    }
+
+    case 'dom-dump': {
+      const outline = await adapter.dumpDom(argument);
+      console.log(JSON.stringify(outline, null, 2));
+      fs.writeFileSync('dom-tree.json', JSON.stringify(outline, null, 2), 'utf-8');
+      break;
+    }
+
+    case 'cookies-get': {
+      if (!argument) {
+        console.error('Error: please provide a domain. Example: timepass cookies-get gemini.google.com');
+        process.exit(1);
+      }
+      const cookies = await adapter.getCookies(argument);
+      const outputPath = 'cookies.json';
+      fs.writeFileSync(outputPath, JSON.stringify(cookies, null, 2), {
+        encoding: 'utf-8',
+        mode: 0o600,
+      });
+      console.log(`Cookies for ${argument} saved to ${outputPath} (contains secrets — file created with mode 600).`);
+      break;
+    }
+
+    case 'cookies-restore': {
+      const domain = positionals[0];
+      const filePath = positionals[1];
+      if (!domain || !filePath) {
+        console.error('Error: please provide a domain and a cookie file path.');
+        console.log('Example: timepass cookies-restore gemini.google.com cookies.json');
+        process.exit(1);
+      }
+      await adapter.restoreCookies(domain, JSON.parse(fs.readFileSync(filePath, 'utf-8')));
+      console.log(`Cookies restored for ${domain}.`);
+      break;
+    }
+
+    case 'ask-with-files': {
+      const query = positionals[0];
+      const filePaths = positionals.slice(1);
+
+      if (!query || filePaths.length === 0) {
+        console.error('Error: please provide a query and at least one file path.');
+        console.log('Example: timepass ask-with-files "What is in this file?" test.txt');
+        process.exit(1);
+      }
+
+      const response = await adapter.askWithFiles(query, filePaths);
+      reportPartial(response);
+      console.log(response.text);
+      fs.writeFileSync('response.md', response.text, 'utf-8');
+      break;
+    }
+
+    case 'file-upload': {
+      if (!argument) {
+        console.error('Error: please provide a file path.');
+        process.exit(1);
+      }
+      await adapter.uploadFile({ filePath: argument });
+      console.log('File uploaded successfully.');
+      break;
+    }
+
+    case 'tab-list': {
+      const tabs = await adapter.listTabs();
+      console.log('\nOpen tabs:');
+      tabs.forEach((tab, index) => {
+        console.log(`${index + 1}. [${tab.tabId}] ${tab.title} - ${tab.url}`);
+      });
+      break;
+    }
+
+    case 'tab-create': {
+      if (!argument) {
+        console.error('Error: please provide a URL to open.');
+        process.exit(1);
+      }
+      const tab = await adapter.createTab(argument);
+      console.log(`Tab created: [${tab.tabId}] ${tab.url}`);
+      break;
+    }
+
+    case 'tab-close': {
+      if (!argument || isNaN(Number(argument))) {
+        console.error('Error: please provide a valid tab ID.');
+        process.exit(1);
+      }
+      await adapter.closeTab(Number(argument));
+      console.log(`Tab ${argument} closed.`);
+      break;
+    }
+
+    case 'tab-switch': {
+      if (!argument || isNaN(Number(argument))) {
+        console.error('Error: please provide a valid tab ID.');
+        process.exit(1);
+      }
+      await adapter.switchTab(Number(argument));
+      console.log(`Switched to tab ${argument}.`);
+      break;
+    }
+
+    case 'tab-groups': {
+      const groups = await adapter.listGroups();
+      console.log('\nTab groups:');
+      groups.forEach((group, index) => {
+        console.log(`${index + 1}. [${group.groupId}] ${group.title} (${group.tabCount} tabs, ${group.color})`);
+      });
+      break;
+    }
+
+    case 'click-button': {
+      if (!argument) {
+        console.error('Error: please provide a CSS selector.');
+        console.log('Example: timepass click-button "button[aria-label="Send"]"');
+        process.exit(1);
+      }
+      const result = await adapter.clickButton(argument);
+      console.log(`Clicked button successfully:`, JSON.stringify(result));
+      break;
+    }
+
+    case 'get-page-info': {
+      const info = await adapter.getPageInfo();
+      console.log(`Title: ${info.title}`);
+      console.log(`URL: ${info.url}`);
+      console.log(`Domain: ${info.domain}`);
+      break;
+    }
+
+    default:
+      console.error(`Unknown command: ${command}`);
+      printUsage();
+      process.exit(1);
   }
+
+  await adapter.close();
 }
 
-main();
-
-function getMimeType(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  switch (ext) {
-    case '.png': return 'image/png';
-    case '.jpg':
-    case '.jpeg': return 'image/jpeg';
-    case '.gif': return 'image/gif';
-    case '.webp': return 'image/webp';
-    case '.pdf': return 'application/pdf';
-    case '.txt': return 'text/plain';
-    case '.csv': return 'text/csv';
-    case '.json': return 'application/json';
-    default: return 'application/octet-stream';
-  }
-}
+main().catch((error) => {
+  console.error('Error:', error instanceof Error ? error.message : error);
+  process.exit(1);
+});

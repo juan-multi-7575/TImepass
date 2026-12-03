@@ -85,10 +85,10 @@ describe('sessionGuidance', () => {
     expect(guidance).toContain('accounts.google.com')
   })
 
-  it('warns that newChat is not wired through when asked for a new chat into an existing one', () => {
-    const guidance = sessionGuidance({ kind: 'existing', url: APP + '/abc123', wantNew: true, opened: false, ok: true })
+  it('explains how to get a fresh conversation when one was asked for into an existing one', () => {
+    const guidance = sessionGuidance({ kind: 'existing', url: APP + '/abc123', wantNew: true, opened: false })
     expect(guidance).toContain('newChat')
-    expect(guidance).toContain('not yet wired')
+    expect(guidance).toContain('fresh conversation')
   })
 
   it('says the ask will continue the open conversation otherwise', () => {

@@ -11,13 +11,17 @@ import path from 'node:path'
 /**
  * Write one artifact, creating its directory first.
  *
+ * Files are created owner-only (0600): artifacts carry conversation text,
+ * screenshots, and cookie jars — session material other local users must
+ * not read. The mode applies at creation; an existing file keeps its mode.
+ *
  * @param {string} file - Absolute path to write.
  * @param {string | Uint8Array} data - The file contents.
  * @returns {Promise<{ path: string, bytes: number }>} The absolute path and the bytes written.
  */
 export async function writeArtifact(file, data) {
   await fs.mkdir(path.dirname(file), { recursive: true })
-  await fs.writeFile(file, data)
+  await fs.writeFile(file, data, { mode: 0o600 })
   const stats = await fs.stat(file)
   return { path: file, bytes: stats.size }
 }
@@ -39,6 +43,6 @@ export async function readJsonFile(file) {
   try {
     return JSON.parse(raw)
   } catch (error) {
-    throw new Error(file + ' is not valid JSON: ' + (error instanceof Error ? error.message : String(error)))
+    throw new Error(file + ' is not valid JSON: ' + (error instanceof Error ? error.message : String(error)), { cause: error })
   }
 }
