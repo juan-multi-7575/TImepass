@@ -51,6 +51,16 @@ export function createTools(adapter: GeminiAdapter): Server {
         },
       },
       {
+        name: 'browser_capture_response',
+        description: 'Capture the latest Gemini response as a sanitized HTML, reconstructed Markdown, JSON outline, plain text, or PDF. Completion is not verified.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            format: { type: 'string', enum: ['json', 'html', 'markdown', 'text', 'pdf'], description: 'Output format (default: json)' },
+          },
+        },
+      },
+      {
         name: 'browser_screenshot',
         description: 'Capture a viewport screenshot as a base64 PNG data URL',
         inputSchema: { type: 'object', properties: {} },
@@ -102,6 +112,25 @@ export function createTools(adapter: GeminiAdapter): Server {
         const maxDepth = (args as any)?.maxDepth as number | undefined;
         const snapshot = await adapter.dumpDom(selector, maxDepth);
         return { content: [{ type: 'text', text: JSON.stringify(snapshot, null, 2) }] };
+      }
+      case 'browser_capture_response': {
+        const format = (args as any)?.format ?? 'json';
+        if (!['json', 'html', 'markdown', 'text', 'pdf'].includes(format)) {
+          return { content: [{ type: 'text', text: 'Error: invalid response format' }], isError: true };
+        }
+        if (format === 'pdf') {
+          const { pdf, warnings } = await adapter.captureResponsePdf();
+          return { content: [
+            { type: 'text', text: JSON.stringify({ warnings }) },
+            { type: 'resource', resource: { uri: 'timepass://capture/response.pdf', mimeType: 'application/pdf', blob: pdf.toString('base64') } },
+          ] };
+        }
+        const result = await adapter.captureResponse();
+        if (format === 'json') return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+        return { content: [
+          { type: 'text', text: result[format as 'html' | 'markdown' | 'text'] },
+          { type: 'text', text: JSON.stringify({ generating: result.generating, warnings: result.warnings }) },
+        ] };
       }
       case 'browser_screenshot': {
         const dataUrl = await adapter.captureScreenshot();

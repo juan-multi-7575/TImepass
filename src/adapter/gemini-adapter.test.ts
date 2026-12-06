@@ -274,3 +274,37 @@ describe('stream action/stream races', () => {
     expect(settled.text).toBe('the whole answer');
   });
 });
+
+describe('rich response capture', () => {
+  it('returns a capture from the selected extension and propagates failures', async () => {
+    const adapter = new GeminiAdapter();
+    const executeAction = vi.fn().mockResolvedValueOnce({ success: true, data: { success: true, result: { version: 1, markdown: '# Hi', warnings: [] } } })
+      .mockResolvedValueOnce({ success: true, data: { success: false, error: 'No response' } });
+    (adapter as any).driver = { executeAction, close: async () => {} };
+    expect(await adapter.captureResponse()).toMatchObject({ markdown: '# Hi' });
+    expect(executeAction).toHaveBeenCalledWith({ action: 'capture_response' });
+    await expect(adapter.captureResponse()).rejects.toThrow('No response');
+    await adapter.close();
+  });
+
+  it('decodes a PDF returned by the extension', async () => {
+    const adapter = new GeminiAdapter();
+    (adapter as any).driver = {
+      executeAction: vi.fn(async () => ({ success: true, data: { data: Buffer.from('%PDF').toString('base64'), warnings: ['test'] } })),
+      close: async () => {},
+    };
+    const result = await adapter.captureResponsePdf();
+    expect(result.pdf.toString()).toBe('%PDF');
+    expect(result.warnings).toEqual(['test']);
+    await adapter.close();
+  });
+
+  it('passes the requested budget to the driver as well as the page', async () => {
+    const adapter = new GeminiAdapter();
+    const driver = new FakeDriver();
+    (adapter as any).driver = driver;
+    await adapter.ask('hello', { timeoutMs: 123456 });
+    expect(driver.executeAction).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 123456, payload: expect.objectContaining({ timeoutMs: 123456 }) }));
+    await adapter.close();
+  });
+});

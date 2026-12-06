@@ -22,6 +22,7 @@ Commands:
   select-history <title>         Open a specific conversation from history.
   screenshot                     Capture a PNG screenshot of the active tab.
   dom-dump [selector]            Dump DOM subtree as indented text.
+  capture-response [format] [file] Capture latest response: json (default), html, markdown, text, pdf.
   cookies-get <domain>           Read cookies for a domain.
   cookies-restore <domain> <file> Restore cookies from a JSON file.
   ask-with-files <query> <file1> [file2...]  Ask with file attachments.
@@ -109,7 +110,7 @@ async function main() {
   // Validate before connecting: a typo should fail instantly, not after the
   // bridge's 10s extension-wait.
   const COMMANDS = new Set([
-    'ask', 'stream', 'history', 'select-history', 'screenshot', 'dom-dump',
+    'ask', 'stream', 'history', 'select-history', 'screenshot', 'dom-dump', 'capture-response',
     'cookies-get', 'cookies-restore', 'ask-with-files', 'file-upload',
     'tab-list', 'tab-create', 'tab-close', 'tab-switch', 'tab-groups',
     'click-button', 'get-page-info',
@@ -195,6 +196,25 @@ async function main() {
       const outline = await adapter.dumpDom(argument);
       console.log(JSON.stringify(outline, null, 2));
       fs.writeFileSync('dom-tree.json', JSON.stringify(outline, null, 2), 'utf-8');
+      break;
+    }
+
+    case 'capture-response': {
+      const format = argument || 'json';
+      const extensions: Record<string, string> = { json: 'json', html: 'html', markdown: 'md', text: 'txt', pdf: 'pdf' };
+      if (!extensions[format]) throw new Error('Invalid format; use json, html, markdown, text, or pdf.');
+      const outputPath = positionals[1] || `response-capture.${extensions[format]}`;
+      if (format === 'pdf') {
+        const { pdf, warnings } = await adapter.captureResponsePdf();
+        fs.writeFileSync(outputPath, pdf, { mode: 0o600 });
+        for (const warning of warnings) console.error(`[timepass CLI] Warning: ${warning}`);
+      } else {
+        const result = await adapter.captureResponse();
+        const content = format === 'json' ? JSON.stringify(result, null, 2) : result[format as 'html' | 'markdown' | 'text'];
+        fs.writeFileSync(outputPath, content, { encoding: 'utf-8', mode: 0o600 });
+        for (const warning of result.warnings) console.error(`[timepass CLI] Warning: ${warning}`);
+      }
+      console.log(`Response capture saved: ${outputPath}`);
       break;
     }
 

@@ -121,6 +121,51 @@ npx timepass dom-dump "rich-textarea"
 ```
 *Prints the element tree and saves it to `./dom-tree.json`.*
 
+### Capture a rich response
+
+After Gemini has produced an answer, capture the latest `response-container`:
+
+```bash
+npx timepass capture-response                # response-capture.json (default)
+npx timepass capture-response markdown      # response-capture.md
+npx timepass capture-response html answer.html
+npx timepass capture-response pdf answer.pdf
+npx timepass capture-response text answer.txt
+```
+
+The SDK exposes `adapter.captureResponse()` (JSON outline, text, HTML,
+Markdown, warnings) and `adapter.captureResponsePdf()` (PDF buffer and
+warnings). The MCP `browser_capture_response` tool accepts `json`, `html`,
+`markdown`, `text`, or `pdf`; PDF is an embedded MCP resource. Reload the
+extension after updating its files. These captures use the latest Gemini
+response, not an arbitrary web page, and report whether generation appears to
+be in progress. On-demand completion is **not verified**; wait for a completed
+turn first. Do not start another turn while capturing the previous answer.
+
+HTML is a sanitized reconstruction with a restrictive CSP, not raw Gemini
+HTML. Markdown is reconstructed, not the original source; TeX is preserved
+when exposed in MathML annotations. When original TeX is unavailable, math
+falls back to visible/MathML text and a warning. Images are represented by alt
+text and are not downloaded. Custom widgets, closed shadow roots, styling,
+code highlighting and complex layouts may be lost; warnings are best-effort,
+not a guarantee that every loss is detected. PDF uses Chrome's debugger to
+print the sanitized HTML in a temporary tab, then detaches and closes the tab;
+it may differ visually from Gemini. PDF printing and live Gemini compatibility
+require validation in a real Chrome session. Large captures fail explicitly at
+the configured limits instead of silently truncating. Treat exported files as
+sensitive conversation data.
+
+For an opt-in timing/smoke check against a logged-in Chrome session, run
+`npm run build` and then `node scripts/gemini-smoke.mjs` to capture the
+current response. Add `--pdf` to test PDF printing, or `--send "your prompt"`
+to submit one new turn and report time to first delta and completion. This
+reports timings and counts rather than response contents; it is not a benchmark
+or proof of correctness. A `--send` run does submit that prompt to Gemini.
+
+The legacy `ask` and `stream` commands still write their plain-text result to
+`response.md` for compatibility; use `capture-response markdown` for
+reconstructed Markdown.
+
 ### 4. Backup & Restore Cookies
 - **Backup**:
   ```bash
@@ -159,7 +204,7 @@ npx tsx src/mcp/index.ts   # stdio transport; register in your MCP client
 
 Tools: `browser_ask`, `browser_observe` (waits for the current response to
 finish, without typing), `browser_dom_snapshot` (honours `maxDepth`),
-`browser_screenshot` (full data URL), `browser_navigate` (reuses the open
+`browser_capture_response` (rich formats), `browser_screenshot` (full data URL), `browser_navigate` (reuses the open
 Gemini tab), `browser_tabs`, `browser_history`.
 
 The MCP server keeps running even when the extension has not connected yet
@@ -210,7 +255,7 @@ npm run dsh:scratch      # manual driver scratch harness
 ```bash
 npm run typecheck        # tsc --noEmit (src + tests)
 npm run lint             # eslint: extension/, src/, dsh-plugin/src/
-npm test                 # vitest (97 tests)
+npm test                 # vitest unit and DOM-fixture tests
 npm run build            # tsc -p tsconfig.build.json (tests excluded)
 npm run dsh:check        # dsh-plugin tsconfig
 ```

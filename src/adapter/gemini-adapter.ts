@@ -5,7 +5,7 @@ import { BrowserDriver } from '../driver/driver.interface.js';
 import { ExtensionDriver } from '../driver/extension-driver.js';
 import { CdpDriver } from '../driver/cdp-driver.js';
 import { ComponentRegistry } from '../components/registry.js';
-import { GeminiOptions, GeminiResponse, StreamChunk } from './types.js';
+import { GeminiOptions, GeminiResponse, GeminiRichResponse, StreamChunk } from './types.js';
 
 /** Reply shape of the inject_and_send / recover_last_response actions. */
 interface SendReply {
@@ -143,6 +143,7 @@ export class GeminiAdapter {
     this.driver.executeAction<SendReply>({
       action: 'inject_and_send',
       payload,
+      timeoutMs: opts.timeoutMs,
     }).then(
       (res) => {
         if (settled) return;
@@ -171,6 +172,7 @@ export class GeminiAdapter {
   async observe(options?: { timeoutMs?: number; settleMs?: number }): Promise<{ text: string; partial: boolean; chatId: string }> {
     const res = await this.driver.executeAction<{ success: boolean; text?: string; partial?: boolean; chatId?: string; error?: string }>({
       action: 'observe_response',
+      timeoutMs: options?.timeoutMs ?? this.defaultOptions.timeoutMs,
       payload: {
         timeoutMs: options?.timeoutMs ?? this.defaultOptions.timeoutMs,
         settleMs: options?.settleMs,
@@ -250,6 +252,22 @@ export class GeminiAdapter {
       return data;
     }
     throw new Error(res.error || 'Failed to dump DOM subtree.');
+  }
+
+  /** Capture the latest Gemini response without sending another prompt. */
+  async captureResponse(): Promise<GeminiRichResponse> {
+    const res = await this.driver.executeAction<{ success: boolean; result?: GeminiRichResponse; error?: string }>({
+      action: 'capture_response',
+    });
+    if (res.success && res.data?.success && res.data.result) return res.data.result;
+    throw new Error(res.error || res.data?.error || 'Failed to capture Gemini response.');
+  }
+
+  /** Print a sanitized capture in an isolated temporary Chrome tab. */
+  async captureResponsePdf(): Promise<{ pdf: Buffer; warnings: string[] }> {
+    const res = await this.driver.executeAction<{ data?: string; warnings?: string[] }>({ action: 'capture_response_pdf', timeoutMs: 30000 });
+    if (res.success && res.data?.data) return { pdf: Buffer.from(res.data.data, 'base64'), warnings: res.data.warnings || [] };
+    throw new Error(res.error || 'Failed to print Gemini response as PDF.');
   }
 
   async getCookies(domain: string): Promise<any[]> {

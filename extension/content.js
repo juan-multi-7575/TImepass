@@ -96,111 +96,6 @@ if (!window.__timepass_activeMutationObserver) {
   window.__timepass_activeMutationObserver = null;
 }
 
-// ========== BROAD DOM READER ENGINE (site-agnostic) ==========
-
-function getMainContentRoot() {
-  const candidates = ['main', '[role="main"]', '.conversation-container', '#chat-container', '.chat-history', 'response-container'];
-  for (const sel of candidates) {
-    const el = document.querySelector(sel);
-    if (el) {
-      // Prefer the parent that holds all responses if we matched a single response
-      if (sel === 'response-container' && el.parentElement) return el.parentElement;
-      return el.closest('main') || el.parentElement || el;
-    }
-  }
-  return document.body;
-}
-
-const CLICKABLE_CANDIDATE_SELECTOR = 'button, [role="button"], a[href], input, select, textarea, [contenteditable="true"], [onclick], mat-icon-button, gem-icon-button';
-const MAX_STYLE_READS_PER_SNAPSHOT = 2000;
-
-function scoreNode(el, rect) {
-  const style = getComputedStyle(el);
-  const visible = !!(rect.w && rect.h) && style.visibility !== 'hidden' && style.display !== 'none' && parseFloat(style.opacity) > 0.05;
-  const tag = el.tagName.toLowerCase();
-  const role = el.getAttribute('role');
-  const tagSet = tag === 'button' || tag === 'a' || tag === 'input' || tag === 'select' || tag === 'textarea';
-  const clickable = visible && el.getAttribute('aria-disabled') !== 'true' && (style.cursor === 'pointer' || tagSet || role === 'button' || el.hasAttribute('onclick') || el.getAttribute('contenteditable') === 'true');
-  const clickScore = clickable ? Math.min(10, 4 + (style.cursor === 'pointer' ? 3 : 0) + (tagSet ? 2 : 0) + (role === 'button' ? 1 : 0) + (el.hasAttribute('onclick') ? 1 : 0)) / 10 : 0;
-  return { visible, clickable, clickScore };
-}
-
-class DomReader {
-  snapshot(root) {
-    const r = root || getMainContentRoot();
-    const nodes = [];
-    const walker = document.createTreeWalker(r, NodeFilter.SHOW_ELEMENT, null);
-    let n;
-    let styleReads = 0;
-    let clickableCount = 0;
-    while ((n = walker.nextNode())) {
-      if (n === r) continue;
-      const rect = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
-      const entry = {
-        tag: n.tagName ? n.tagName.toLowerCase() : '',
-        cls: typeof n.className === 'string' ? n.className.slice(0, 80) : '',
-        id: n.id || '',
-        text: (n.innerText || '').trim().slice(0, 200),
-        textLen: (n.innerText || '').trim().length,
-        rect: rect ? { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) } : null,
-        visible: !!(n.offsetWidth || n.offsetHeight || n.getClientRects().length),
-        aria: n.getAttribute ? (n.getAttribute('aria-label') || '') : '',
-        clickable: false,
-        clickScore: 0
-      };
-      if (rect && styleReads < MAX_STYLE_READS_PER_SNAPSHOT && n.matches(CLICKABLE_CANDIDATE_SELECTOR)) {
-        const s = scoreNode(n, entry.rect);
-        styleReads++;
-        entry.clickable = s.clickable;
-        entry.clickScore = s.clickScore;
-        if (s.clickable) clickableCount++;
-      }
-      nodes.push(entry);
-      if (nodes.length > 5000) break;
-    }
-    return {
-      ts: Date.now(),
-      rootTag: r.tagName,
-      // The root text is the last-resort answer source, so it has to be able to
-      // hold a long response. `textLen` stays uncapped for the growth signals.
-      text: r.innerText ? r.innerText.slice(0, 40000) : '',
-      textLen: r.innerText ? r.innerText.length : 0,
-      nodes,
-      stats: {
-        total: nodes.length,
-        visible: nodes.filter(x => x.visible).length,
-        clickable: clickableCount,
-        buttons: r.querySelectorAll ? r.querySelectorAll('button, [role="button"]').length : 0
-      }
-    };
-  }
-}
-
-class DomDiffer {
-  diff(prev, curr) {
-    if (!prev) return { added: curr.nodes.length, removed: 0, textDelta: curr.textLen, changed: curr.nodes.length, stable: false };
-    const prevMap = new Map(prev.nodes.map(n => [n.tag + '|' + n.cls.slice(0, 40) + '|' + (n.text || '').slice(0, 40), n]));
-    let added = 0, removed = 0, changed = 0, layoutShifts = 0;
-    const currKeys = new Set();
-    for (const n of curr.nodes) {
-      const k = n.tag + '|' + n.cls.slice(0, 40) + '|' + (n.text || '').slice(0, 40);
-      currKeys.add(k);
-      const p = prevMap.get(k);
-      if (!p) added++;
-      else {
-        if (p.text !== n.text) changed++;
-        if (p.rect && n.rect && (p.rect.x !== n.rect.x || p.rect.y !== n.rect.y)) layoutShifts++;
-      }
-    }
-    for (const k of prevMap.keys()) if (!currKeys.has(k)) removed++;
-    return {
-      added, removed, changed, layoutShifts,
-      textDelta: curr.textLen - prev.textLen,
-      stable: added === 0 && removed === 0 && changed === 0 && layoutShifts === 0
-    };
-  }
-}
-
 // --- Completion signals -----------------------------------------------------
 // Gemini swaps the composer send button for a stop button while a turn is in
 // flight and restores it when the turn ends. That toggle is the authoritative
@@ -236,7 +131,7 @@ function isGenerating() {
 function renderFingerprint(el) {
   if (!el) return '';
   const text = (el.textContent || '').trim();
-  return text.length + ':' + el.querySelectorAll('*').length;
+  return el.querySelectorAll('*').length + ':' + text;
 }
 
 // Liveness beacon for the service worker. A slow-but-alive page keeps emitting
@@ -254,121 +149,13 @@ function beat(extra) {
   }
 }
 
-class CompletionHeuristic {
-  constructor(opts) {
-    this.settleMs = (opts && opts.settleMs) || 3000;
-    this.pollMs = (opts && opts.pollMs) || 500;
-    this.snapshots = [];
-    this.stableRun = 0;
-    this.baselineCopyCount = 0;
-    this.baselineClickableCount = 0;
-    this.baselineTextLen = 0;
-  }
-  push(snap) {
-    const prev = this.snapshots[this.snapshots.length - 1];
-    if (prev) {
-      // A gap much wider than the poll interval means the page was blocked and
-      // we observed nothing during it, so that interval proves nothing about
-      // whether the output stopped changing.
-      if (snap.ts - prev.ts > this.pollMs * 3) this.stableRun = 0;
-      else if (prev.text === snap.text) this.stableRun += 1;
-      else this.stableRun = 0;
-    }
-    this.snapshots.push(snap);
-    if (this.snapshots.length > 20) this.snapshots.shift();
-  }
-  setBaseline(snap) {
-    this.baselineCopyCount = snap.nodes.filter(n => n.aria && /copy/i.test(n.aria) && n.visible).length;
-    this.baselineClickableCount = snap.nodes.filter(n => n.clickable && n.aria && /copy|share|export|thumbs/i.test(n.aria)).length;
-    this.baselineTextLen = snap.textLen;
-  }
-  hasNewCopySignal(snap) {
-    const cur = snap.nodes.filter(n => n.aria && /copy/i.test(n.aria) && n.visible).length;
-    return cur > this.baselineCopyCount;
-  }
-  hasNewClickableSignal(snap) {
-    const cur = snap.nodes.filter(n => n.clickable && n.aria && /copy|share|export|thumbs/i.test(n.aria)).length;
-    return cur > this.baselineClickableCount;
-  }
-  hasErrorSignal(snap) {
-    return snap.nodes.some(n => n.aria && /error|alert/i.test(n.aria)) ||
-           /something went wrong|failed to generate|you stopped this response/i.test(snap.text);
-  }
-  // Counted in observations that actually executed, not in elapsed
-  // milliseconds. A long generation that pauses for seconds between chunks, or
-  // a tab that freezes, produces one wide gap rather than a run of agreeing
-  // samples, so it can no longer fake a completed turn.
-  requiredSamples() { return Math.max(3, Math.ceil(this.settleMs / this.pollMs)); }
-  textStable() { return this.stableRun >= this.requiredSamples(); }
-  hasNewContent(snap) {
-    return snap.textLen > this.baselineTextLen + 120;
-  }
-  isComplete(diff, snap) {
-    if (this.hasErrorSignal(snap)) return { done: true, reason: 'error' };
-    if (!this.hasNewContent(snap)) return { done: false, reason: 'waiting-content' };
-    if (isGenerating()) return { done: false, reason: 'still-generating' };
-    if (!this.textStable()) return { done: false, reason: 'waiting-stable' };
-    if (this.hasNewCopySignal(snap)) return { done: true, reason: 'copy+stable' };
-    if (this.hasNewClickableSignal(snap)) return { done: true, reason: 'clickable+stable' };
-    if (diff && diff.stable) return { done: true, reason: 'stable' };
-    return { done: true, reason: 'stable-samples' };
-  }
-}
-
-// The selection rule lives in answer-root.js so it can be unit tested; see
-// that file for why "biggest block" is the wrong answer here. Fall back to
-// null if the helper was not loaded, which degrades to full page text.
-function findAnswerRoot() {
-  const api = (typeof globalThis !== 'undefined' && globalThis.__timepassAnswer) || null;
-  return api ? api.findAnswerRoot(document) : null;
-}
-
 function readAnswerText(root) {
   const api = (typeof globalThis !== 'undefined' && globalThis.__timepassAnswer) || null;
   if (api) return api.readAnswerText(root);
   return root ? (root.textContent || '').trim().replace(/^Gemini said\s*/i, '').trim() : '';
 }
 
-// Choosing what a timeout may return is the same testable decision as choosing
-// the answer root, so it lives in answer-root.js too. Without the helper the
-// timeout path falls back to the first non-empty source, which is the old
-// unlabelled-partial behaviour.
-function timeoutOutcome(candidates) {
-  const api = (typeof globalThis !== 'undefined' && globalThis.__timepassAnswer) || null;
-  if (api) return api.timeoutOutcome(candidates);
-  for (const c of candidates) {
-    if (!c) continue;
-    const text = (c.text || '').trim();
-    if (text.length > (typeof c.minLength === 'number' ? c.minLength : 0)) {
-      return { text, partial: true, source: c.source };
-    }
-  }
-  return null;
-}
-
-class ResponseExtractor {
-  extract(snap, prevSnap) {
-    // Read the live DOM, never the snapshot's stored text: a snapshot node
-    // keeps only the first 200 characters, so selecting the "largest" node out
-    // of it returned a 200-character fragment of the real answer.
-    const root = findAnswerRoot();
-    const direct = readAnswerText(root);
-    if (direct.length > 20) return direct;
-    // Last resort: the page text. This includes surrounding chrome, but it is
-    // complete, which beats a correct-looking fragment.
-    let t = snap.text || '';
-    t = t.replace(/^Gemini said\s*/i, '').replace(/Show code\s*/i, '').trim();
-    // Strip user prompt echo
-    const lines = t.split('\n').filter(l => l.trim());
-    // Drop first lines that look like conversation header
-    if (lines[0] && /Conversation with Gemini|You said/i.test(lines[0])) lines.shift();
-    if (lines[0] && lines[0].length < 80 && prevSnap && prevSnap.text.includes(lines[0].slice(0, 30))) lines.shift();
-    return lines.join('\n').trim() || t;
-  }
-}
-
-// Broad observeResponse — DOM-diff polling, works across Gemini/Claude/DeepSeek etc.
-// Falls back to narrow selector if provided for speed.
+// Observe a selected Gemini response, without falling back to unrelated page text.
 async function observeResponse(config = {}) {
   const {
     responseSelector = 'response-container',
@@ -376,13 +163,11 @@ async function observeResponse(config = {}) {
     errorSelectors = ["[role='alert']", "[class*='error']"],
     settleMs = 3000,
     timeoutMs = 60000,
-    pollMs = 600
+    pollMs = 600,
+    preSendContainers = null,
+    observeCurrent = false
   } = config;
 
-  const reader = new DomReader();
-  const differ = new DomDiffer();
-  const heuristic = new CompletionHeuristic({ settleMs, pollMs });
-  const extractor = new ResponseExtractor();
 
   function resolveNarrowEl() {
     const all = document.querySelectorAll(responseSelector);
@@ -394,7 +179,7 @@ async function observeResponse(config = {}) {
   // silently polls the previous turn whenever the chat already had an answer,
   // which returns the old reply; and on a fresh chat the new container may not
   // exist yet, which dropped us to the weaker broad path.
-  const preSend = new Set(document.querySelectorAll(responseSelector));
+  const preSend = preSendContainers || new Set(document.querySelectorAll(responseSelector));
   // One budget for the whole turn, not one per phase. The broad phase used to
   // start a fresh `timeoutMs` after the narrow phase had already spent up to
   // 45s, so a turn could occupy the page for nearly twice `timeoutMs` — long
@@ -402,11 +187,11 @@ async function observeResponse(config = {}) {
   // treats `timeoutMs` as the total, so the page has to treat it the same way.
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
-  const narrowDeadline = startedAt + Math.min(timeoutMs, 45000);
+  const narrowDeadline = deadline;
   const STABLE_SAMPLES = Math.max(3, Math.ceil(settleMs / pollMs));
   const STALL_GAP_MS = Math.max(1500, pollMs * 3);
 
-  let pinned = null;
+  let pinned = observeCurrent ? resolveNarrowEl() : null;
   let lastFp = null;
   let lastText = '';
   let stableSamples = 0;
@@ -419,8 +204,11 @@ async function observeResponse(config = {}) {
     // Only a container that did not exist before we sent is a candidate.
     // Falling back to a pre-send container here would hand back the previous
     // turn's answer as if it were the reply to this prompt.
-    const fresh = all.find(el => !preSend.has(el));
-    if (fresh) pinned = fresh;
+    if (pinned && !pinned.isConnected) {
+      throw new Error('Pinned response was replaced; cannot safely identify the same turn');
+    }
+    const fresh = observeCurrent ? null : all.find(el => !preSend.has(el));
+    if (!pinned && fresh) pinned = fresh;
     return pinned;
   }
 
@@ -472,69 +260,12 @@ async function observeResponse(config = {}) {
     }
   }
 
-  let prevSnap = reader.snapshot();
-  heuristic.push(prevSnap);
-  heuristic.setBaseline(prevSnap);
-  let streamedText = '';
-
-  console.log('[Timepass] broad observeResponse start, baseline textLen', prevSnap.textLen, 'visible', prevSnap.stats.visible, 'baselineCopy', heuristic.baselineCopyCount);
-
-  while (Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, pollMs));
-    const snap = reader.snapshot();
-    const diff = differ.diff(prevSnap, snap);
-    heuristic.push(snap);
-
-    console.log('[Timepass] poll textLen', snap.textLen, 'delta', diff.textDelta, 'added', diff.added, 'changed', diff.changed, 'layout', diff.layoutShifts);
-
-    const currentText = extractor.extract(snap, prevSnap);
-    if (currentText && currentText.length > streamedText.length) {
-      const delta = currentText.slice(streamedText.length);
-      streamedText = currentText;
-      try { chrome.runtime.sendMessage({ type: "stream_delta", delta, accumulatedText: streamedText }); } catch (err) { console.warn('[Timepass] Failed to relay stream delta:', err); }
-    }
-
-    const c = heuristic.isComplete(diff, snap);
-    if (c.done) {
-      console.log('[Timepass] broad completion reason', c.reason);
-      // Check narrow errors first
-      const fresh = resolveNarrowEl();
-      if (fresh) {
-        for (const sel of errorSelectors) {
-          const e = fresh.querySelector(sel);
-          if (e && e.innerText && e.innerText.trim()) throw new Error('Gemini error: ' + e.innerText.trim());
-        }
-      }
-      if (c.reason === 'error') throw new Error('Response error detected');
-      await new Promise(r => setTimeout(r, 500));
-      const finalSnap = reader.snapshot();
-      const finalText = extractor.extract(finalSnap, prevSnap);
-      try { chrome.runtime.sendMessage({ type: "turn_complete", text: finalText, partial: false, chatId: window.location.href }); } catch (err) { console.warn('[Timepass] Failed to relay turn completion:', err); }
-      return { text: finalText, partial: false, reason: c.reason };
-    }
-    prevSnap = snap;
-  }
-  // Timeout: the answer is unfinished. Returning the best text we have is
-  // still better than throwing, but it is returned *labelled*, so no caller
-  // downstream can mistake a fragment for a finished answer.
-  console.log('[Timepass] broad observe timeout, returning extractor fallback');
-  const finalSnap = reader.snapshot();
-  const narrow = resolveNarrowEl();
-  const outcome = timeoutOutcome([
-    { source: 'extracted', text: extractor.extract(finalSnap, null), minLength: 10 },
-    { source: 'response-container', text: narrow ? (narrow.textContent || narrow.innerText || '').replace(/^Gemini said\s*/i, '').trim() : '' }
-  ]);
-  if (!outcome) throw new Error('Timeout waiting for response completion');
-
-  // Only relay the tail we had not already streamed, so the adapter's
-  // accumulated text and this one agree.
-  if (outcome.text.length > streamedText.length) {
-    const delta = outcome.text.slice(streamedText.length);
-    try { chrome.runtime.sendMessage({ type: "stream_delta", delta, accumulatedText: outcome.text }); } catch (err) { console.warn('[Timepass] Failed to relay stream delta:', err); }
-  }
-  console.warn('[Timepass] TIMED OUT after ' + timeoutMs + 'ms - returning PARTIAL answer (' + outcome.source + ', ' + outcome.text.length + ' chars)');
-  try { chrome.runtime.sendMessage({ type: "turn_complete", text: outcome.text, partial: true, reason: 'timeout', chatId: window.location.href }); } catch (err) { console.warn('[Timepass] Failed to relay turn completion:', err); }
-  return { text: outcome.text, partial: true, reason: 'timeout' };
+  // Never substitute the previous answer or unrelated page text for a turn
+  // whose response container was not observed.
+  const text = pinned && pinned.isConnected ? readAnswerText(pinned) : '';
+  if (!text) throw new Error('Timeout waiting for the selected Gemini response');
+  try { chrome.runtime.sendMessage({ type: "turn_complete", text, partial: true, reason: 'timeout', chatId: window.location.href }); } catch (err) { console.warn('[Timepass] Failed to relay turn completion:', err); }
+  return { text, partial: true, reason: 'timeout' };
 }
 
 // Re-read the answer that Gemini already saved, used after the service worker
@@ -819,11 +550,17 @@ function findInputEditor() {
 }
 
 // Typing simulation — handles both contenteditable and textarea/input
-function simulateTyping(element, text) {
+function simulateTyping(element, text, deadline = Infinity) {
   return new Promise((resolve, reject) => {
     let current = element;
     current.focus();
     current.click();
+    const readEditor = el => (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') ? el.value : (el.textContent || '');
+    const existing = readEditor(current);
+    if (existing && existing.trim() !== 'Ask Gemini') {
+      reject(new Error('Prompt editor contains an existing draft; refusing to overwrite or append to it.'));
+      return;
+    }
     // Clear placeholder content
     if (current.tagName === 'TEXTAREA' || current.tagName === 'INPUT') {
       current.value = '';
@@ -831,6 +568,20 @@ function simulateTyping(element, text) {
     } else {
       // contenteditable: ensure empty
       if (current.innerText && current.innerText.trim() === 'Ask Gemini') current.textContent = '';
+    }
+    // Prefer native insertion for editors that accept it. If unsupported and
+    // nothing changed, retain the conservative chunked fallback. A partial or
+    // unexpected mutation is an error, never a reason to insert the prompt twice.
+    if (current.isConnected && typeof document.execCommand === 'function') {
+      try { document.execCommand('insertText', false, text); } catch { /* use fallback if unchanged */ }
+      if (current.isConnected) {
+        const inserted = readEditor(current);
+        if (inserted === text) { resolve(); return; }
+        if (inserted) {
+          reject(new Error('Native prompt insertion did not match the requested text; refusing to send.'));
+          return;
+        }
+      }
     }
     const chunkSize = 15;
     let i = 0;
@@ -841,6 +592,12 @@ function simulateTyping(element, text) {
     let relocations = 0;
     const MAX_RELOCATIONS = 5;
     const interval = setInterval(() => {
+      beat({ typing: true });
+      if (Date.now() >= deadline) {
+        clearInterval(interval);
+        reject(new Error('Timeout while inserting prompt'));
+        return;
+      }
       if (!current.isConnected) {
         relocations++;
         if (relocations > MAX_RELOCATIONS) {
@@ -852,31 +609,35 @@ function simulateTyping(element, text) {
         // No editor yet: wait for the next tick rather than giving up.
         if (!fresh) return;
         current = fresh;
-        const api = (typeof globalThis !== 'undefined' && globalThis.__timepassAnswer) || null;
-        i = api
-          ? api.resumeTypingIndex(current.textContent, text.length)
-          : (current.textContent || '').trim().length;
+        const restored = readEditor(current);
+        if (!text.startsWith(restored)) {
+          clearInterval(interval);
+          reject(new Error('Replacement editor contains unexpected text; refusing to send.'));
+          return;
+        }
+        i = restored.length;
         return;
       }
       if (i >= text.length) {
         clearInterval(interval);
-        current.dispatchEvent(new Event("input", { bubbles: true }));
-        current.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+        if (readEditor(current) !== text) {
+          reject(new Error('Prompt verification failed; refusing to send.'));
+          return;
+        }
         resolve();
         return;
       }
-      const chunk = text.slice(i, i + chunkSize);
+      let end = Math.min(i + chunkSize, text.length);
+      // Never dispatch half of a UTF-16 surrogate pair as a separate input.
+      if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]) && /[\uDC00-\uDFFF]/.test(text[end])) end++;
+      const chunk = text.slice(i, end);
       if (current.tagName === 'TEXTAREA' || current.tagName === 'INPUT') {
         current.value += chunk;
       } else {
         current.textContent += chunk;
-        // For rich-textarea, also update inner p if present
-        const p = current.querySelector('p');
-        if (p) p.textContent += chunk;
       }
-      current.dispatchEvent(new Event("input", { bubbles: true }));
-      element.dispatchEvent(new InputEvent("input", { bubbles: true, data: chunk }));
-      i += chunkSize;
+      current.dispatchEvent(new InputEvent("input", { bubbles: true, data: chunk, inputType: "insertText" }));
+      i += chunk.length;
     }, 30);
   });
 }
@@ -884,10 +645,10 @@ function simulateTyping(element, text) {
 // Find the Gemini "Send" button using the same tiered selectors as click_send
 function findSendButton() {
   const selectors = [
-    'gem-icon-button.send-button',
     'gem-icon-button.send-button button',
-    '.send-button',
     '.send-button button',
+    'gem-icon-button.send-button',
+    '.send-button',
     'button[aria-label*="Send"]',
     'button[aria-label*="send"]',
     'button[mattooltip*="Send"]',
@@ -972,19 +733,18 @@ if (!window.__timepass_listener_registered) {
         try {
           // Model switch disabled for iterative stability — re-enable after broad observer passes
           // const rawModel = payload && (payload.model || payload.modelId);
-          await simulateTyping(editor, text);
+          const deadline = Date.now() + (payload?.timeoutMs || 60000);
+          await simulateTyping(editor, text, deadline);
           const btn = findSendButton();
-          if (btn) {
-            console.log("[Timepass] clicking send button");
-            btn.click();
-          } else {
-            console.warn("[Timepass] send button NOT found after typing");
-          }
+          if (!btn) throw new Error("Send button not found or disabled after typing");
+          const preSendContainers = new Set(document.querySelectorAll("response-container"));
+          btn.click();
 
           // Wait for response completion (copy button signal)
           const outcome = await observeResponse({
             settleMs: payload?.settleMs || 3000,
-            timeoutMs: payload?.timeoutMs || 60000
+            timeoutMs: Math.max(1, deadline - Date.now()),
+            preSendContainers
           });
 
           sendResponse({
@@ -1022,7 +782,8 @@ if (!window.__timepass_listener_registered) {
         try {
           const outcome = await observeResponse({
             settleMs: (payload && payload.settleMs) || 3000,
-            timeoutMs: (payload && payload.timeoutMs) || 60000
+            timeoutMs: (payload && payload.timeoutMs) || 60000,
+            observeCurrent: true
           });
           sendResponse({
             success: true,
@@ -1044,6 +805,27 @@ if (!window.__timepass_listener_registered) {
 
     if (action === "select_history") {
       sendResponse(selectHistory(payload));
+      return;
+    }
+
+    if (action === "capture_response") {
+      try {
+        // Only Gemini's own response container is accepted; never export the
+        // entire page or an arbitrary selector by accident.
+        const all = document.querySelectorAll('response-container');
+        const root = all[all.length - 1];
+        if (!root) throw new Error('No Gemini response container found');
+        const api = globalThis.__timepassRichResponse;
+        if (!api) throw new Error('Rich response capture helper is unavailable; reload the extension');
+        const result = api.capture(root, { baseUrl: window.location.href });
+        result.chatId = window.location.href;
+        result.generating = isGenerating();
+        if (result.generating) result.warnings.push('Gemini is still generating; this capture may be incomplete.');
+        else result.warnings.push('Completion status is unverified for this on-demand capture.');
+        sendResponse({ success: true, result });
+      } catch (err) {
+        sendResponse({ success: false, error: err.message });
+      }
       return;
     }
 
