@@ -137,14 +137,14 @@ async function connectWebSocket() {
 }
 
 // Ensure Gemini tab exists and is in the "Timepass Gemini" Tab Group
-async function getOrCreateGeminiTab(targetUrl = "https://gemini.google.com/app") {
+async function getOrCreateGeminiTab(targetUrl) {
   // Query existing Gemini tabs
   const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
   let tab = tabs[0];
 
   if (!tab) {
     // Create new pinned background tab
-    tab = await chrome.tabs.create({ url: targetUrl, active: false, pinned: true });
+    tab = await chrome.tabs.create({ url: targetUrl || "https://gemini.google.com/app", active: false, pinned: true });
     tab = await waitTabLoaded(tab.id);
   } else {
     // An explicit target URL means the caller wants THAT conversation (e.g.
@@ -272,7 +272,7 @@ async function sendMessageWithRetry(tabId, message, maxRetries = 3) {
         // global, and injecting content.js alone would silently lose it.
         await chrome.scripting.executeScript({
           target: { tabId },
-          files: ["answer-root.js", "content.js"]
+          files: ["answer-root.js", "rich-response.js", "content.js"]
         }).catch(() => { /* Ignore if re-injection fails */ });
 
         continue;
@@ -314,6 +314,43 @@ async function handleServerMessage(message) {
   let tab = null;
 
   try {
+    if (action === "capture_response_pdf") {
+      // Print only HTML produced by our own sanitizer, never caller-provided HTML.
+      const geminiTab = await getOrCreateGeminiTab();
+      const capture = await sendMessageWithRetry(geminiTab.id, { id, action: "capture_response" });
+      if (!capture || !capture.success || !capture.result?.html) {
+        throw new Error(capture?.error || "Failed to capture response for PDF");
+      }
+      const dataUrl = "data:text/html;charset=utf-8," + encodeURIComponent(capture.result.html);
+      if (dataUrl.length > 1500000) throw new Error("Response is too large for PDF rendering; HTML and Markdown remain available");
+      let printTab = null;
+      let attached = false;
+      try {
+        printTab = await chrome.tabs.create({ url: dataUrl, active: false });
+        const deadline = Date.now() + 15000;
+        let loaded = false;
+        while (Date.now() < deadline) {
+          const current = await chrome.tabs.get(printTab.id);
+          if (current.status === "complete") { loaded = true; break; }
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        if (!loaded) throw new Error("Timed out loading the temporary PDF page");
+        const target = { tabId: printTab.id };
+        await chrome.debugger.attach(target, "1.3");
+        attached = true;
+        const pdf = await chrome.debugger.sendCommand(target, "Page.printToPDF", { printBackground: true, preferCSSPageSize: true });
+        if (!pdf?.data) throw new Error("Chrome returned an empty PDF");
+        if (pdf.data.length > 20000000) throw new Error("PDF exceeds the transfer size limit");
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ id, success: true, response: { data: pdf.data, warnings: capture.result.warnings } }));
+        }
+      } finally {
+        if (attached) await chrome.debugger.detach({ tabId: printTab.id }).catch(() => {});
+        if (printTab?.id) await chrome.tabs.remove(printTab.id).catch(() => {});
+      }
+      return;
+    }
+
     if (action === "capture_screenshot") {
       tab = await getOrCreateGeminiTab(payload?.url);
 

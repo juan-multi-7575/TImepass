@@ -27,6 +27,7 @@ export class ExtensionDriver implements BrowserDriver {
         const expectedToken = process.env.TIMEPASS_WS_TOKEN;
         this.wss = new WebSocketServer({
           port: this.port,
+          host: '127.0.0.1',
           // Bridge authentication: a web page the user visits must never drive
           // the browser or read cookies (CSWSH). Node clients (CLI, dsh) send
           // no Origin; the MV3 extension sends chrome-extension:// — both are
@@ -48,7 +49,7 @@ export class ExtensionDriver implements BrowserDriver {
         });
 
         this.wss.on('connection', (ws) => {
-          console.log('[ExtensionDriver] Chrome extension connected over WebSocket.');
+          console.error('[ExtensionDriver] Chrome extension connected over WebSocket.');
           this.clientSocket = ws;
 
           ws.on('message', (data) => {
@@ -65,7 +66,7 @@ export class ExtensionDriver implements BrowserDriver {
                 } else if (msg.level === 'warn') {
                   console.warn(`\x1b[33m${prefix} ${msg.text}\x1b[0m`);
                 } else {
-                  console.log(`\x1b[90m${prefix} ${msg.text}\x1b[0m`);
+                  console.error(`\x1b[90m${prefix} ${msg.text}\x1b[0m`);
                 }
                 return;
               }
@@ -87,7 +88,7 @@ export class ExtensionDriver implements BrowserDriver {
           });
 
           ws.on('close', () => {
-            console.log('[ExtensionDriver] Chrome extension disconnected.');
+            console.error('[ExtensionDriver] Chrome extension disconnected.');
             if (this.clientSocket === ws) {
               this.clientSocket = null;
             }
@@ -104,8 +105,8 @@ export class ExtensionDriver implements BrowserDriver {
         });
 
         this.wss.on('listening', () => {
-          console.log(`[ExtensionDriver] WebSocket server listening on ws://127.0.0.1:${this.port}`);
-          console.log('[ExtensionDriver] Waiting for Chrome extension connection...');
+          console.error(`[ExtensionDriver] WebSocket server listening on ws://127.0.0.1:${this.port}`);
+          console.error('[ExtensionDriver] Waiting for Chrome extension connection...');
 
           // Fail loudly if the extension never dials in: resolving here made
           // callers believe they were connected and deferred the error to the

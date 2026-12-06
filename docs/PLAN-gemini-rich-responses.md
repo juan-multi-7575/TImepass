@@ -1,0 +1,63 @@
+# Plan: Gemini rich-response extraction and fast, reliable interaction
+
+> **Implementation status:** A first implementation now provides on-demand
+> text, JSON outline, sanitized HTML, reconstructed Markdown, and Chrome PDF
+> capture, plus targeted observer/input fixes and fixture tests. The baseline
+> notes below describe the code *before* those changes. Real Chrome/Gemini
+> validation, visual-fidelity improvements, stronger turn-bound capture,
+> mutation-driven observation, and measured performance targets remain open.
+
+## Scope and outcome
+
+Keep automation restricted to the Gemini tab. Capture one **specific assistant turn** and make it available as plain text, a JSON DOM outline, HTML, Markdown with math, and PDF. Rich extraction is opt-in so existing `ask`, `stream`, and DOM-dump consumers keep working. The existing DOM snapshot remains JSON by default; `ask` continues to return text unless formats are requested. Do not promise byte-for-byte original Markdown or perfect visual equivalence: Gemini may expose only rendered DOM, and interactive controls, closed shadow roots, media, source formatting, or original LaTeX may not be recoverable. Report these losses explicitly rather than inventing content.
+
+This plan includes remaining work; the performance targets below have not been measured or guaranteed.
+
+## Current check (static inspection; no real Chrome/Gemini session available)
+
+- The live path is `extension/content.js`, not the separate TypeScript component handlers. `findInputEditor` tries prioritized CSS selectors then an adaptive scan. `simulateTyping` inserts 15 UTF-16 code units every 30 ms plus a final tick: about 0.23 s for 100 characters or 2.03 s for 1,000 characters, excluding timer throttling, editor replacement, browser work and send/generation time. Element lookup itself is not benchmarked.
+- The input routine appends to an existing contenteditable except for the placeholder, sets `textContent` (which destroys child markup), and resumes a replacement editor based on trimmed text length rather than verifying the actual prefix; input/textarea replacement also reads `textContent` instead of `value`. It dispatches one event on the original element after a relocation. The send path logs a missing send button but continues observing, so a failed send may look like a long timeout. These need real-browser regression coverage before calling input reliable.
+- `observeResponse` polls every 600 ms and normally requires five unchanged samples (roughly 3 s after its baseline sample); if no generation indicator was observed it requires ten (roughly 6 s). Page scheduling and rendering can add delay. The initial narrow path can take up to 45 s before broad fallback. Streaming can appear earlier, but generation/network time dominates and is not controlled by this tool.
+- The observer reads `textContent` from a response container. It may include hidden or duplicated math/UI text, lose structure and formatting, and cannot provide the original LaTeX by itself. The broad snapshot caps root text at 40,000 characters. The JSON subtree serializer has a default depth of 10 and omits text nodes. CLI currently writes plain extracted text to `response.md`, not converted Markdown.
+- `observe_response` calls the same observer as a new send: it records existing response containers as pre-send and looks for a new one, even though observing the current response should not require a new container. The fallback may wait a long time or return unrelated page content. The baseline for `inject_and_send` is also taken after clicking Send, leaving a race if Gemini creates the response immediately.
+- The adapter resolves on either `turn_complete` or the action reply, whichever arrives first; rich data must be present consistently on both paths. Its `timeoutMs` is currently placed in the action payload, while `ExtensionDriver` reads the top-level action budget, so configured budgets can diverge. Existing tests use stubs/fakes and do not establish live-site correctness or speed.
+
+## Design
+
+### 1. Identify and capture the correct turn
+
+- Before sending, record existing response containers and a turn/request ID; then send and pin the newly created assistant turn using a `MutationObserver` plus a bounded polling fallback. Do not send twice on retries. Verify that Send is enabled and fail clearly if it is absent, disabled, or does not submit within a bounded confirmation window.
+- Separate `observe current turn` from `observe new turn`: current mode pins the selected existing response; new-turn mode uses the pre-send baseline. Keep the same pinned turn through streaming, completion, capture, and recovery. Detect replacement/stale nodes and resolve only within the same turn, otherwise return an explicit ambiguity/error.
+- On completion or timeout, make one consistent cloned snapshot of the answer subtree and its metadata. Extract requested representations from that snapshot, not from different live DOM reads. Keep timeout output marked `partial`, with source, completion reason, warnings, and unavailable formats. Never silently fall back to the entire page as a completed answer.
+
+### 2. Preserve structure, math, and provenance
+
+- Build a versioned intermediate representation (IR) from the captured subtree: ordered text and inline/block nodes, headings, links, lists, tables, quotes, code/language, citations, images and alt text, math, and supported UI blocks. Traverse open shadow roots where available; record unsupported/closed roots and missing resources. Preserve meaningful whitespace and ordering. Exclude action buttons and duplicated accessible/visual math only when positively identified.
+- Math: look first for explicitly exposed original TeX, for example `annotation[encoding="application/x-tex"]` inside MathML or verified data attributes, keeping inline/display mode. Preserve MathML and rendered markup as fallbacks. Do not infer that every Gemini math node uses a particular library or reconstruct guessed TeX. Mark unavailable source and conversion loss per expression.
+- Keep raw answer-subtree HTML as an optional diagnostic artifact, clearly labeled **untrusted** and not standalone; never execute it. Produce a separate sanitized, standalone HTML export with safe links and carefully scoped styles, bounded resource collection, and math rendering or preserved MathML. Sanitize scripts, event handlers, unsafe URLs and active content; do not embed cookies, browser credentials, or unrelated page DOM. Resolve relative URLs safely and never fetch arbitrary resources by default.
+- Markdown export should preserve structural semantics and exact available TeX using `$...$` / `$$...$$` with safe escaping. Tables, fenced code, citations and image references should round-trip where possible. For nonrepresentable UI, include a useful textual fallback and a warning rather than silent loss. Do not claim reconstructed Markdown is Gemini's original source.
+- JSON: keep current snapshot behavior for compatibility. Add a separately versioned rich-outline/IR mode with text nodes, math/provenance, truncation markers and stable per-capture IDs. Distinguish captured IDs from durable selectors; specify depth/size limits and surface truncation.
+- PDF: render the sanitized standalone export via an explicitly supported local Chrome print-to-PDF path, separate from extraction and off the critical streaming path. Verify math fonts, page breaks, code, tables and images. Capture only allowed resources; report unavailable resources and PDF errors without discarding successful HTML/Markdown. PDF may be visually different from the live Gemini UI.
+
+### 3. Interfaces and transport
+
+- Extend SDK result compatibly with optional requested artifacts and metadata (format, source, partial, warnings, truncation). Keep `text`, `chatId`, and `partial`. Include a turn identifier and ensure action reply, event completion, recovery and stream settlement share the same versioned result. Stream text first; finish requested conversion after the pinned turn is captured. Propagate cancellation, deadlines, disconnects and partial state consistently.
+- Add explicit CLI format/output-path options and avoid calling plain text Markdown. Expose an MCP rich-capture tool or explicit format arguments, with proper errors, size limits and artifact handling. Keep old MCP tools and snapshot JSON default compatible. Avoid giant base64 PDF strings by default; define a supported MCP binary/resource or explicit local-file workflow without exposing sensitive paths.
+- Large captures: bound DOM depth, nodes, bytes, image sizes and execution time; return explicit truncation/errors. Decide and test chunking or artifact transfer before exceeding WebSocket/MCP message limits. Never silently truncate. Avoid indiscriminate logging of prompts, content or embedded assets.
+
+### 4. Improve interaction latency without sacrificing correctness
+
+- Instrument editor discovery, verified insertion, send confirmation, first answer/delta, generation end, settle, capture and each conversion separately. Record monotonic timings and redacted aggregate metrics; distinguish tool overhead from Gemini/network generation latency.
+- Replace chunked synthetic typing with a tested fast insertion strategy compatible with the live Gemini editor, retaining a conservative fallback. Verify the entire intended prompt (including Unicode, multiline, whitespace, long prompts and pre-existing draft) before sending; preserve user drafts or require an explicit replace policy. On replacement, compare the real value/prefix instead of relying on length. Abort safely on mismatch; do not risk duplicate submissions.
+- Use scoped mutation observation for first-token and DOM-change signals, with low-frequency fallback polling for missed events and background-tab throttling. Keep reliable generation/completion signals and a measured settle window for delayed math/images; do not classify a paused response as complete merely to improve speed. Permit bounded configuration and preserve partial/uncertain status.
+- Fix top-level driver timeout propagation and ensure one end-to-end budget covers typing, send, observation and optional capture, with clearly separated conversion budgets. Provide explicit timeout/cancellation and cleanup.
+
+## Delivery phases and acceptance tests
+
+1. **Baseline and correctness:** add fixture-based DOM/browser tests for pre-send vs current-turn observation, fast-created responses, missing/disabled Send, stale/replaced editors, short and long replies, errors, partials, reconnect and timeout propagation. Add real-Chrome opt-in Gemini smoke/benchmark harness using an already authenticated user session; never include credentials or collected answers in fixtures. Establish p50/p95 before optimization.
+2. **Canonical capture and JSON:** pin a turn and produce versioned, text-bearing outline/IR with explicit limits. Test multiple turns and chunks, hidden controls, whitespace, long answers, open shadow roots and DOM mutations. Preserve existing API behavior.
+3. **HTML and Markdown:** test fixture matrix of inline/display math (including exposed TeX and MathML-only), fenced code, tables, lists, citations, links, images, unsupported UI, malicious HTML and missing assets. Compare text order and expected structural representation; verify that omissions are flagged and exported HTML cannot execute scripts.
+4. **PDF:** test rendering and text extraction/page layout on local fixtures, including long equations and page breaks. Verify independent failure handling and resource isolation. Add a real-Gemini export check where available.
+5. **Performance and reliability:** benchmark warmed and cold sessions on short/long prompts and responses, background tabs and throttled machines; record browser/version and sample size. Proposed initial targets, subject to baseline and tuning: warmed editor lookup p95 < 200 ms; verified insertion of a 1,000-character prompt p95 < 1 s; first-delta relay overhead p95 < 500 ms after the DOM update; HTML/Markdown capture of a representative 10,000-node response p95 < 2 s, excluding Gemini generation and PDF rendering. Measure completion-detection overhead and false-completion rate separately; no latency goal may override correctness. Targets are not measured or guaranteed yet.
+
+Run existing `npm test`, `npm run typecheck`, `npm run build`, `npm run lint` and `npm run dsh:check`, plus the new browser tests. Require real-session results before claiming live Gemini accuracy or performance. Maintain fixtures without private conversation content, and document Chrome/Gemini UI drift and output-fidelity limitations.
