@@ -44,6 +44,8 @@
     scrollBy,
     selectOption,
     ping,
+    rectOf,
+    focusRef,
   };
 
   defineHidden(globalThis, '__timepassAgent', { version: 1, api });
@@ -67,6 +69,24 @@
           case 'agent_act':
             sendResponse({ ok: true, data: await api.act(message.payload || {}) });
             return;
+          case 'agent_rect':
+            sendResponse({ ok: true, data: api.rectOf(message.payload || {}) });
+            return;
+          case 'agent_focus':
+            sendResponse({ ok: true, data: api.focusRef(message.payload || {}) });
+            return;
+          case 'agent_eval': {
+            const expression = message.payload && message.payload.expression;
+            if (typeof expression !== 'string') {
+              sendResponse({ ok: false, error: { code: 'invalid_payload', message: 'agent_eval needs an expression.' } });
+              return;
+            }
+            // Isolated world: not subject to the page CSP. `new Function` is
+            // allowed here, unlike a MAIN-world eval on a strict-CSP page.
+            const value = await new Function('return (' + expression + ')')();
+            sendResponse({ ok: true, data: { value: value === undefined ? null : value, world: 'isolated' } });
+            return;
+          }
           default:
             sendResponse({ ok: false, error: { code: 'invalid_payload', message: 'Unknown agent action: ' + action } });
         }
@@ -571,6 +591,34 @@
   function resolveScope(selector) {
     if (!selector) return document.body || document.documentElement;
     return document.querySelector(selector);
+  }
+
+  /**
+   * Viewport centre of a ref, for the CDP tier to dispatch a trusted click.
+   * Refs stay resolvable across tiers because the ref store lives here.
+   */
+  function rectOf(payload) {
+    const el = payload.ref ? refStore.resolve(payload.ref) : payload.selector ? document.querySelector(payload.selector) : null;
+    if (!el) {
+      throw typed('stale_ref', `Ref ${payload.ref || payload.selector} is not on the current page. Take a new snapshot.`);
+    }
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+    return {
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+      width: rect.width,
+      height: rect.height,
+      inViewport: rect.top >= 0 && rect.left >= 0 && rect.bottom <= (window.innerHeight || 0) + 1 && rect.right <= (window.innerWidth || 0) + 1,
+    };
+  }
+
+  /** Focus a ref (or selector) so CDP keystrokes land in it. */
+  function focusRef(payload) {
+    const el = payload.ref ? refStore.resolve(payload.ref) : payload.selector ? document.querySelector(payload.selector) : null;
+    if (!el) return { focused: false };
+    revealElement(el);
+    focusElement(el);
+    return { focused: document.activeElement === el };
   }
 
   function ping() {

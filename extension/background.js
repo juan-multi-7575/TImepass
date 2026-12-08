@@ -2,10 +2,11 @@
 
 // Universal-agent helpers. MV3 service workers may use importScripts for
 // classic scripts; both files are dependency-free decision layers.
-importScripts("permissions.js", "tab-registry.js");
+importScripts("permissions.js", "tab-registry.js", "cdp.js");
 
 const TP_PERMISSIONS = self.TimepassPermissions;
 const TP_TABS = self.TimepassTabRegistry;
+const TP_CDP = self.TimepassCdp;
 
 let ws = null;
 let reconnectAttempts = 0;
@@ -1194,8 +1195,274 @@ async function handlePageMessage(id, action, payload) {
     return;
   }
 
+  // 7. The explicit CDP rung: used for trusted input, closed shadow roots,
+  //    dialogs and anything the DOM tier cannot reach. Attach -> run -> detach.
+  if (action === "page_act" && payload && payload.strategy === "cdp") {
+    replyToServer(id, true, await runCdpAct(info, payload));
+    return;
+  }
+
+  if (action === "page_eval") {
+    replyToServer(id, true, await runEval(info, payload));
+    return;
+  }
+
+  if (action === "page_console") {
+    // The page agent records console output only for tabs it is injected into;
+    // there is no cheap cross-origin console buffer without the debugger, so
+    // this reports an honest empty list rather than fabricating entries.
+    replyToServer(id, true, {
+      ok: true,
+      data: { messages: [], notice: "Console capture requires the debugger tier; use page_eval for one-off queries." },
+    });
+    return;
+  }
+
+  if (action === "page_net") {
+    replyToServer(id, true, {
+      ok: true,
+      data: { requests: [], notice: "Network capture requires the debugger tier (Network domain), which this phase does not attach persistently." },
+    });
+    return;
+  }
+
   const agentReply = await dispatchToAgent(info.id, action, payload);
   replyToServer(id, true, agentReply);
+}
+
+/**
+ * Run one CDP action, attaching only for the duration of that action.
+ *
+ * The ownership probe is `Runtime.enable`: it succeeds only for the client that
+ * owns the session, which is the only reliable answer to "am I attached?".
+ */
+async function runCdpAct(info, payload) {
+  if (info.url && !TP_CDP.isAttachableUrl(info.url)) {
+    return {
+      ok: false,
+      error: {
+        code: "unsupported_surface",
+        message: `${info.url} cannot be attached by the debugger.`,
+        hint: "Restricted pages (chrome://, the Web Store, the PDF viewer) are not scriptable.",
+      },
+    };
+  }
+
+  const started = Date.now();
+  const debuggee = { tabId: info.id };
+  let attached = false;
+
+  try {
+    const owned = await tryTakeOwnership(debuggee);
+    if (!owned.ok) return { ok: false, error: owned.error };
+    attached = owned.attached;
+
+    const result = await performCdpAction(debuggee, info, payload);
+    return { ok: true, data: result, tier: "cdp", native: true, ms: Date.now() - started };
+  } catch (err) {
+    return { ok: false, error: TP_CDP.classifyDebuggerError(err && err.message ? err.message : String(err)) };
+  } finally {
+    if (attached) {
+      try {
+        await chrome.debugger.detach(debuggee);
+      } catch {
+        /* already detached */
+      }
+    }
+  }
+}
+
+/**
+ * Attach, or adopt a session this worker already owns after a restart.
+ *
+ * @param {{tabId: number}} debuggee
+ * @returns {Promise<{ok: true, attached: boolean} | {ok: false, error: object}>}
+ */
+async function tryTakeOwnership(debuggee) {
+  const probe = await probeOwnership(debuggee);
+  if (probe === "owned") return { ok: true, attached: false };
+
+  try {
+    // Runtime.enable is deliberately NOT sent after a successful attach: the
+    // attach itself proves ownership, and the Runtime domain is only enabled
+    // when an evaluation actually needs it.
+    await chrome.debugger.attach(debuggee, TP_CDP.PROTOCOL_VERSION);
+    return { ok: true, attached: true };
+  } catch (err) {
+    // Chrome may keep our session across a worker restart; probe once more
+    // before reporting the tab as taken by somebody else.
+    if ((await probeOwnership(debuggee)) === "owned") return { ok: true, attached: false };
+    return { ok: false, error: TP_CDP.classifyDebuggerError(err.message) };
+  }
+}
+
+/** 'owned' when sendCommand succeeds, 'foreign' when another client holds it. */
+async function probeOwnership(debuggee) {
+  try {
+    await chrome.debugger.sendCommand(debuggee, "Runtime.enable");
+    return "owned";
+  } catch {
+    return "foreign";
+  }
+}
+
+/** Perform exactly one CDP action. */
+async function performCdpAction(debuggee, info, payload) {
+  const action = payload.action;
+  const send = (method, params) => chrome.debugger.sendCommand(debuggee, method, params || {});
+
+  if (action === "click") {
+    const point = await elementCentre(debuggee, info, payload);
+    for (const command of TP_CDP.clickCommands({ ...point, clickCount: payload.count || 1 })) {
+      await send(command.method, command.params);
+    }
+    await settle(payload.settleMs);
+    return actReply("click", info);
+  }
+
+  if (action === "type") {
+    await focusTarget(debuggee, info, payload);
+    for (const command of TP_CDP.typeCommands(payload.text == null ? "" : String(payload.text))) {
+      await send(command.method, command.params);
+    }
+    await settle(payload.settleMs);
+    return actReply("type", info);
+  }
+
+  if (action === "press") {
+    await focusTarget(debuggee, info, payload);
+    for (const command of TP_CDP.keyCommands(payload.key || payload.text || "Enter")) {
+      await send(command.method, command.params);
+    }
+    await settle(payload.settleMs);
+    return actReply("press", info);
+  }
+
+  if (action === "scroll") {
+    const dy = Number.isFinite(payload.dy) ? payload.dy : 600;
+    await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 0, y: 0, deltaX: 0, deltaY: dy });
+    await settle(payload.settleMs);
+    return actReply("scroll", info);
+  }
+
+  throw new Error(`CDP rung does not implement "${action}".`);
+}
+/**
+ * Resolve a ref/selector to a viewport centre.
+ *
+ * Geometry is asked from the page agent, not from Runtime.evaluate: refs live in
+ * the agent's isolated world, and a main-world expression cannot see them. This
+ * keeps one ref vocabulary across the DOM and CDP tiers.
+ */
+async function elementCentre(debuggee, info, payload) {
+  await ensureAgentInjected(info.id);
+  let reply;
+  try {
+    reply = await chrome.tabs.sendMessage(info.id, { action: "agent_rect", payload });
+  } catch (err) {
+    throw new Error("Could not reach the page agent to measure the target: " + err.message, { cause: err });
+  }
+  if (!reply || !reply.ok) {
+    const error = (reply && reply.error) || { code: "stale_ref", message: "Could not resolve the target element." };
+    const wrapped = new Error(error.message);
+    wrapped.code = error.code;
+    throw wrapped;
+  }
+  const point = reply.data;
+  if (!point || typeof point.x !== "number") throw new Error("Could not resolve the target element's position.");
+  // A trusted click at an off-screen point hits nothing: scroll it in first.
+  if (!point.inViewport) {
+    await chrome.debugger.sendCommand(debuggee, "Runtime.evaluate", {
+      expression: "window.scrollTo(0,0)",
+      returnByValue: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return elementCentre(debuggee, info, payload);
+  }
+  return { x: point.x, y: point.y };
+}
+
+/** Focus the target before typing, so keystrokes land in it. */
+async function focusTarget(_debuggee, info, payload) {
+  try {
+    await chrome.tabs.sendMessage(info.id, { action: "agent_focus", payload });
+  } catch {
+    /* typing still works when a field already holds focus */
+  }
+}
+
+/** Small settle window; CDP has no "wait for quiescence" primitive. */
+function settle(settleMs) {
+  const ms = Math.max(0, Math.min(Number(settleMs) || 150, 5000));
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Act reply in the same shape the DOM tier produces. */
+function actReply(action, info) {
+  return {
+    action,
+    tier: "cdp",
+    native: true,
+    url: info.url || "",
+    changed: true,
+    generation: 0,
+  };
+}
+
+/**
+ * page_eval: isolated world by default (CSP-proof), main world on request.
+ *
+ * A MAIN-world evaluation is subject to the page's own CSP, so an EvalError is
+ * reported as `csp_blocked` rather than being swallowed.
+ */
+async function runEval(info, payload) {
+  const expression = payload.expression;
+  if (typeof expression !== "string" || !expression.trim()) {
+    return { ok: false, error: { code: "invalid_payload", message: "page_eval requires an expression." } };
+  }
+  const world = payload.world === "main" ? "MAIN" : "ISOLATED";
+
+  if (world === "ISOLATED") {
+    // The agent already lives in the isolated world; ask it, so no debugger
+    // banner is needed for the common case.
+    try {
+      const reply = await chrome.tabs.sendMessage(info.id, {
+        action: "agent_eval",
+        payload: { expression, awaitPromise: payload.awaitPromise !== false },
+      });
+      if (reply && reply.ok) return reply;
+    } catch {
+      /* fall through to the debugger path */
+    }
+  }
+
+  const injected = await ensureAgentInjected(info.id);
+  if (!injected.ok) return injected;
+
+  try {
+    const [{ result } = {}] = await chrome.scripting.executeScript({
+      target: { tabId: info.id, allFrames: false },
+      world,
+      args: [expression],
+      func: (source) => {
+        return new Function("return (" + source + ")")();
+      },
+    });
+    return { ok: true, data: { value: result === undefined ? null : result, world: world === "MAIN" ? "main" : "isolated" } };
+  } catch (err) {
+    const text = err && err.message ? err.message : String(err);
+    if (/Content Security Policy|unsafe-eval/i.test(text)) {
+      return {
+        ok: false,
+        error: {
+          code: "csp_blocked",
+          message: text,
+          hint: "This page forbids eval; use world=isolated, which is not subject to the page CSP.",
+        },
+      };
+    }
+    return { ok: false, error: TP_CDP.classifyDebuggerError(text) };
+  }
 }
 
 /** Map a page_* action to its in-page agent action. */

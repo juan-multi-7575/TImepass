@@ -6,6 +6,7 @@ const source = readFileSync(new URL('./background.js', import.meta.url), 'utf8')
 const helperSources = {
   'permissions.js': readFileSync(new URL('./permissions.js', import.meta.url), 'utf8'),
   'tab-registry.js': readFileSync(new URL('./tab-registry.js', import.meta.url), 'utf8'),
+  'cdp.js': readFileSync(new URL('./cdp.js', import.meta.url), 'utf8'),
 };
 
 const GEMINI_TAB = { id: 5, url: 'https://gemini.google.com/app', title: 'Gemini', status: 'complete', windowId: 1, groupId: -1, active: false };
@@ -68,7 +69,21 @@ function setup(options = {}) {
       onRemoved: { addListener: vi.fn() },
     },
     tabGroups: { query: vi.fn(async () => []), update: vi.fn() },
-    debugger: { attach: vi.fn(), detach: vi.fn(), sendCommand: vi.fn() },
+    // A debugger fake that behaves like Chrome: commands fail unless this
+    // client is attached, so the ownership probe is exercised for real.
+    debugger: (() => {
+      const state = { attached: false };
+      return {
+        state,
+        attach: vi.fn(async () => { state.attached = true; }),
+        detach: vi.fn(async () => { state.attached = false; }),
+        sendCommand: vi.fn(async (_target, method) => {
+          if (!state.attached) throw new Error(`Debugger is not attached to the tab with id: 9`);
+          if (method === 'Runtime.evaluate') return { result: { value: true } };
+          return {};
+        }),
+      };
+    })(),
     scripting: { executeScript: vi.fn(async () => []) },
     sidePanel: { setPanelBehavior: vi.fn(async () => {}) },
   };
@@ -281,5 +296,128 @@ describe('page_* routing: host grant gate', () => {
     const { call } = setup({ enabled: true });
     const reply = await call('page_bogus');
     expect(reply.response).toMatchObject({ ok: false, error: { code: 'invalid_payload' } });
+  });
+});
+
+describe('page_* routing: CDP tier', () => {
+  const granted = ['https://gemini.google.com/*', 'https://docs.example.com/*'];
+
+  it('attaches, dispatches trusted input, then detaches', async () => {
+    const { call, chrome } = setup({
+      enabled: true,
+      granted,
+      session: { attached: [9], mine: [], auto: false },
+    });
+    chrome.tabs.sendMessage.mockImplementation(async (_tabId, message) => {
+      if (message.action === 'agent_ping') return { ok: true, data: {} };
+      if (message.action === 'agent_rect') return { ok: true, data: { x: 10, y: 20, inViewport: true } };
+      return { ok: true, data: {} };
+    });
+
+    const reply = await call('page_act', { tabId: 9, action: 'click', ref: 'e1', strategy: 'cdp', settleMs: 0 });
+    expect(reply.response).toMatchObject({ ok: true, data: { action: 'click', tier: 'cdp', native: true } });
+    expect(chrome.debugger.attach).toHaveBeenCalledWith({ tabId: 9 }, '1.3');
+    expect(chrome.debugger.detach).toHaveBeenCalledWith({ tabId: 9 });
+    // One ownership probe before attaching, then three mouse events.
+    const methods = chrome.debugger.sendCommand.mock.calls.map((args) => args[1]);
+    expect(methods).toEqual(['Runtime.enable', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent', 'Input.dispatchMouseEvent']);
+  });
+
+  it('refuses a restricted surface without attaching', async () => {
+    const { call, chrome } = setup({
+      enabled: true,
+      granted,
+      tabs: [{ ...SITE_TAB, url: 'chrome://settings' }],
+      session: { attached: [9], mine: [], auto: false },
+    });
+    // chrome:// is refused by the surface gate before the CDP branch anyway.
+    const reply = await call('page_act', { tabId: 9, action: 'click', ref: 'e1', strategy: 'cdp' });
+    expect(reply.response.error.code).toBe('unsupported_surface');
+    expect(chrome.debugger.attach).not.toHaveBeenCalled();
+  });
+
+  it('reports debugger_unavailable when DevTools already holds the tab', async () => {
+    const { call, chrome } = setup({
+      enabled: true,
+      granted,
+      session: { attached: [9], mine: [], auto: false },
+    });
+    // Nothing attached and attach is refused: somebody else owns the tab.
+    chrome.debugger.attach.mockImplementation(async () => { throw new Error('Another debugger is already attached to the tab with id: 9'); });
+
+    const reply = await call('page_act', { tabId: 9, action: 'click', ref: 'e1', strategy: 'cdp' });
+    expect(reply.response.error.code).toBe('debugger_unavailable');
+    expect(reply.response.error.hint).toContain('DevTools');
+  });
+
+  it('adopts a session this worker already owns after a restart', async () => {
+    const { call, chrome } = setup({
+      enabled: true,
+      granted,
+      session: { attached: [9], mine: [], auto: false },
+    });
+    chrome.tabs.sendMessage.mockImplementation(async (_tabId, message) => {
+      if (message.action === 'agent_rect') return { ok: true, data: { x: 1, y: 2, inViewport: true } };
+      return { ok: true, data: {} };
+    });
+    // Pretend a previous worker incarnation left our session attached.
+    chrome.debugger.state.attached = true;
+    const reply = await call('page_act', { tabId: 9, action: 'click', ref: 'e2', strategy: 'cdp', settleMs: 0 });
+    expect(reply.response.ok).toBe(true);
+    // Probe said "owned", so no attach and no detach (we did not open it).
+    expect(chrome.debugger.attach).not.toHaveBeenCalled();
+    expect(chrome.debugger.detach).not.toHaveBeenCalled();
+  });
+
+  it('carries a stale ref through the CDP tier instead of clicking point 0,0', async () => {
+    const { call, chrome } = setup({
+      enabled: true,
+      granted,
+      session: { attached: [9], mine: [], auto: false },
+    });
+    chrome.tabs.sendMessage.mockImplementation(async (_tabId, message) => {
+      if (message.action === 'agent_ping') return { ok: true, data: {} };
+      if (message.action === 'agent_rect') return { ok: false, error: { code: 'stale_ref', message: 'Ref e1 is not on the current page.' } };
+      return { ok: true, data: {} };
+    });
+    const reply = await call('page_act', { tabId: 9, action: 'click', ref: 'e1', strategy: 'cdp' });
+    expect(reply.response.ok).toBe(false);
+    expect(reply.response.error.message).toContain('not on the current page');
+    expect(chrome.debugger.detach).toHaveBeenCalled();
+  });
+});
+
+describe('page_eval', () => {
+  const granted = ['https://gemini.google.com/*', 'https://docs.example.com/*'];
+
+  it('uses the agent (isolated world) so no debugger banner is shown', async () => {
+    const { call, chrome } = setup({ enabled: true, granted, session: { attached: [9], mine: [], auto: false } });
+    chrome.tabs.sendMessage.mockImplementation(async (_tabId, message) => {
+      if (message.action === 'agent_ping') return { ok: true, data: {} };
+      if (message.action === 'agent_eval') return { ok: true, data: { value: 42, world: 'isolated' } };
+      return { ok: true, data: {} };
+    });
+    const reply = await call('page_eval', { tabId: 9, expression: '6*7' });
+    expect(reply.response).toMatchObject({ ok: true, data: { value: 42, world: 'isolated' } });
+    expect(chrome.debugger.attach).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a MAIN-world injection and reports CSP refusals', async () => {
+    const { call, chrome } = setup({ enabled: true, granted, session: { attached: [9], mine: [], auto: false } });
+    chrome.tabs.sendMessage.mockImplementation(async (_tabId, message) => {
+      if (message.action === 'agent_ping') return { ok: true, data: {} };
+      throw new Error('no receiver');
+    });
+    chrome.scripting.executeScript.mockImplementation(async () => {
+      throw new Error('Refused to evaluate a string as JavaScript because Content Security Policy prohibits unsafe-eval');
+    });
+    const reply = await call('page_eval', { tabId: 9, expression: 'window.__X', world: 'main' });
+    expect(reply.response).toMatchObject({ ok: false, error: { code: 'csp_blocked' } });
+    expect(reply.response.error.hint).toContain('isolated');
+  });
+
+  it('rejects an empty expression', async () => {
+    const { call } = setup({ enabled: true, granted, session: { attached: [9], mine: [], auto: false } });
+    expect((await call('page_eval', { tabId: 9, expression: '  ' })).response.error.code).toBe('invalid_payload');
   });
 });
