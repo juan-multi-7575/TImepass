@@ -1,5 +1,12 @@
 // Timepass Gemini Extension - Background Service Worker
 
+// Universal-agent helpers. MV3 service workers may use importScripts for
+// classic scripts; both files are dependency-free decision layers.
+importScripts("permissions.js", "tab-registry.js");
+
+const TP_PERMISSIONS = self.TimepassPermissions;
+const TP_TABS = self.TimepassTabRegistry;
+
 let ws = null;
 let reconnectAttempts = 0;
 const MAX_BACKOFF_MS = 30000; // 30s max
@@ -314,6 +321,15 @@ async function handleServerMessage(message) {
   let tab = null;
 
   try {
+    // Universal site control is a separate, opt-in action family. It never
+    // touches the Gemini tab code path below: the gate refuses ungranted
+    // origins, the registry refuses unattached tabs, and with the feature flag
+    // off every page_* action answers not_implemented.
+    if (typeof action === "string" && action.startsWith("page_")) {
+      await handlePageMessage(id, action, payload || {});
+      return;
+    }
+
     if (action === "capture_response_pdf") {
       // Print only HTML produced by our own sanitizer, never caller-provided HTML.
       const geminiTab = await getOrCreateGeminiTab();
@@ -755,6 +771,48 @@ const FREEZE_RELOAD_MS = 20000;
 /** The turn currently being observed, or null when idle. */
 let activeTurn = null;
 
+// Side panel + popup control messages. These come from an extension page, not
+// from a web page, so they are trusted by origin; they still never widen a
+// grant on their own (the panel performs permissions.request under a gesture).
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || typeof message.type !== 'string') return undefined;
+
+  if (message.type === 'agent_attach' || message.type === 'agent_detach') {
+    (async () => {
+      if (message.type === 'agent_attach') {
+        const result = await attachPageTab({ tabId: message.tabId });
+        sendResponse(result);
+      } else {
+        const state = await readTabState();
+        const next = TP_TABS.detach(state, message.tabId);
+        await writeTabState(next);
+        sendResponse({ ok: true, data: { attached: next.attached } });
+      }
+    })().catch((err) => sendResponse({ ok: false, error: { code: 'invalid_payload', message: err.message } }));
+    return true; // async response
+  }
+
+  if (message.type === 'agent_capabilities') {
+    (async () => {
+      const gate = await readGateState();
+      const state = await readTabState();
+      sendResponse({
+        ok: true,
+        data: {
+          universalEnabled: gate.enabled,
+          version: chrome.runtime.getManifest().version,
+          grantedOrigins: gate.granted,
+          attachedTabs: state.attached,
+          cdpAvailable: Boolean(chrome.debugger),
+        },
+      });
+    })();
+    return true;
+  }
+
+  return undefined;
+});
+
 // Relays messages from content script back to server
 chrome.runtime.onMessage.addListener((message, _sender, _sendResponse) => {
   // Liveness beacon: kept in the worker, never forwarded. A page that is slow
@@ -930,3 +988,372 @@ async function writeCookies(domain, payload) {
     );
   }
 }
+
+// --- Universal site control (page_*) --------------------------------------
+// Decision-only in this phase: feature flag, host grant, tab attachment and
+// capability reporting are live; the page agent that performs read/snapshot/
+// act lands in U2/U3, so those actions answer not_implemented for now instead
+// of pretending to work.
+
+/** Origins already covered by the manifest's required host_permissions. */
+const REQUIRED_ORIGINS = ["https://gemini.google.com"];
+
+/** Send one reply for an action id. */
+function replyToServer(id, success, response, error) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const envelope = success
+    ? { id, success: true, response }
+    : { id, success: false, error: typeof error === "string" ? error : (error && error.message) || "unknown error" };
+  try {
+    ws.send(JSON.stringify(envelope));
+  } catch (err) {
+    console.error("[Timepass MV3] Failed to send page reply:", err);
+  }
+}
+
+/** Load the agent-tab registry from session storage. */
+async function readTabState() {
+  try {
+    const stored = await chrome.storage.session.get(TP_TABS.STORAGE_KEY);
+    return TP_TABS.normalizeState(stored && stored[TP_TABS.STORAGE_KEY]);
+  } catch {
+    return TP_TABS.emptyState();
+  }
+}
+
+/** Persist the agent-tab registry. */
+async function writeTabState(state) {
+  try {
+    await chrome.storage.session.set({ [TP_TABS.STORAGE_KEY]: state });
+  } catch (err) {
+    console.warn("[Timepass MV3] Could not persist agent tabs:", err);
+  }
+}
+
+/**
+ * The origins the extension currently holds host permission for, as a set the
+ * gate can use. chrome.permissions.getAll() also reports the required hosts,
+ * so required and optional grants are filtered the same way.
+ */
+async function readGrantedOrigins() {
+  try {
+    const all = await chrome.permissions.getAll();
+    const origins = (all.origins || [])
+      .map((pattern) => TP_PERMISSIONS.originOf(String(pattern).replace(/\*$/, "")))
+      .filter(Boolean);
+    return [...new Set(origins)];
+  } catch (err) {
+    console.warn("[Timepass MV3] Could not read granted origins:", err);
+    return [];
+  }
+}
+
+/** Current gate state: feature flag + grants + required origins + allow-all. */
+async function readGateState() {
+  const local = await chrome.storage.local.get([TP_PERMISSIONS.FLAG_KEY, "allowAllSites"]);
+  return {
+    enabled: TP_PERMISSIONS.isUniversalEnabled(local),
+    granted: await readGrantedOrigins(),
+    requiredOrigins: REQUIRED_ORIGINS,
+    allowAll: local.allowAllSites === true,
+  };
+}
+
+/** Resolve a target tab for a page_* action, enforcing attachment. */
+async function resolvePageTab(state, tabId) {
+  const target = TP_TABS.resolveTarget(state, tabId);
+  if (!target.tabId) {
+    return { error: TP_TABS.notAttached(target.error), info: null };
+  }
+  try {
+    const info = await chrome.tabs.get(target.tabId);
+    return { error: null, info };
+  } catch {
+    // Chrome closed the tab behind our back: drop it from the registry so the
+    // next call sees a consistent view instead of a phantom id.
+    const pruned = TP_TABS.detach(state, target.tabId);
+    await writeTabState(pruned);
+    return { error: TP_TABS.notAttached(`Tab ${target.tabId} no longer exists.`), info: null };
+  }
+}
+
+const PAGE_ACTIONS = new Set([
+  "page_read",
+  "page_snapshot",
+  "page_act",
+  "page_open",
+  "page_nav",
+  "page_tabs",
+  "page_attach",
+  "page_detach",
+  "page_eval",
+  "page_net",
+  "page_console",
+  "page_capabilities",
+]);
+
+async function handlePageMessage(id, action, payload) {
+  // 1. Unknown action.
+  if (!PAGE_ACTIONS.has(action)) {
+    replyToServer(id, true, {
+      ok: false,
+      error: { code: "invalid_payload", message: `Unknown page action: ${action}` },
+    });
+    return;
+  }
+
+  // 2. Capabilities is always answerable so a caller can discover why the
+  //    rest is refused, and so the CLI can print the exact state.
+  if (action === "page_capabilities") {
+    const gate = await readGateState();
+    const state = await readTabState();
+    replyToServer(id, true, {
+      ok: true,
+      data: {
+        universalEnabled: gate.enabled,
+        version: chrome.runtime.getManifest().version,
+        grantedOrigins: gate.granted,
+        attachedTabs: state.attached,
+        cdpAvailable: Boolean(chrome.debugger),
+        tiers: gate.enabled ? ["dom", "pointer", "cdp"] : [],
+        budgets: { maxNodes: 5000, maxRefs: 300, maxChars: 20000, maxMillis: 1500 },
+      },
+    });
+    return;
+  }
+
+  // 3. Feature flag.
+  const gate = await readGateState();
+  if (!gate.enabled) {
+    replyToServer(id, true, TP_PERMISSIONS.notEnabled());
+    return;
+  }
+
+  // 4. Tab bookkeeping never needs host access: listing tabs is metadata.
+  if (action === "page_tabs") {
+    const tabs = await listPageTabs(payload.scope || "attached");
+    replyToServer(id, true, { ok: true, data: { tabs } });
+    return;
+  }
+
+  if (action === "page_attach") {
+    const result = await attachPageTab(payload);
+    replyToServer(id, true, result);
+    return;
+  }
+
+  if (action === "page_detach") {
+    const state = await readTabState();
+    const next = TP_TABS.detach(state, payload.tabId);
+    await writeTabState(next);
+    replyToServer(id, true, { ok: true, data: { attached: next.attached } });
+    return;
+  }
+
+  // 5. Everything else needs an attached tab AND a host grant for its origin.
+  const state = await readTabState();
+
+  if (action === "page_open") {
+    const targetUrl = String(payload.url || "");
+    const refusal = TP_PERMISSIONS.gate(targetUrl, gate);
+    if (!refusal.allowed) {
+      replyToServer(id, true, refusal.reply);
+      return;
+    }
+    replyToServer(id, true, await openPageTab(payload, targetUrl));
+    return;
+  }
+
+  const { error, info } = await resolvePageTab(state, payload.tabId);
+  if (error) {
+    replyToServer(id, true, error);
+    return;
+  }
+
+  const url = info.url || info.pendingUrl || "";
+  const refusal = TP_PERMISSIONS.gate(url, gate);
+  if (!refusal.allowed) {
+    replyToServer(id, true, refusal.reply);
+    return;
+  }
+
+  // page_nav with a target URL must gate the DESTINATION too, not just the
+  // page it is leaving, or a granted site could be used to drive an ungranted one.
+  if (action === "page_nav" && typeof payload.url === "string" && payload.url) {
+    const destination = TP_PERMISSIONS.gate(payload.url, gate);
+    if (!destination.allowed) {
+      replyToServer(id, true, destination.reply);
+      return;
+    }
+  }
+
+  // 6. The page agent (U2/U3) is not built yet. Refuse honestly rather than
+  //    answering ok:true with no data.
+  replyToServer(id, true, {
+    ok: false,
+    error: {
+      code: "not_implemented",
+      message: `${action} needs the page agent, which ships in the next phase.`,
+      hint: "Host grants and tab attachment are ready; read/snapshot/act are not.",
+    },
+  });
+}
+
+/** List tabs with attach + grant state. */
+async function listPageTabs(scope) {
+  const state = await readTabState();
+  const gate = await readGateState();
+  const query = scope === "all" || scope === "mine" ? {} : { url: ["http://*/*", "https://*/*"] };
+  const tabs = await chrome.tabs.query(query);
+  const groups = await chrome.tabGroups.query({});
+
+  return tabs
+    .filter((tab) => {
+      if (scope === "attached") return state.attached.includes(tab.id);
+      if (scope === "mine") return state.mine.includes(tab.id);
+      return true;
+    })
+    .map((tab) => ({
+      id: tab.id,
+      url: tab.url || tab.pendingUrl || "",
+      title: tab.title || "",
+      status: tab.status || "unknown",
+      active: tab.active === true,
+      windowId: tab.windowId,
+      groupId: tab.groupId,
+      groupName: groups.find((g) => g.id === tab.groupId)?.title || null,
+      attached: state.attached.includes(tab.id),
+      mine: state.mine.includes(tab.id),
+      granted: TP_PERMISSIONS.isAllowed(tab.url || tab.pendingUrl || "", gate),
+    }));
+}
+
+/** Attach an existing tab, or open+attach a URL. */
+async function attachPageTab(payload) {
+  const state = await readTabState();
+
+  if (payload.auto === true) {
+    const next = { ...state, auto: true };
+    await writeTabState(next);
+    return { ok: true, data: { attached: next.attached } };
+  }
+
+  if (payload.url) {
+    const gate = await readGateState();
+    const refusal = TP_PERMISSIONS.gate(String(payload.url), gate);
+    if (!refusal.allowed) return refusal.reply;
+    const opened = await openPageTab({ url: payload.url, group: true }, String(payload.url));
+    return opened;
+  }
+
+  if (!payload.tabId) {
+    return { ok: false, error: { code: "invalid_payload", message: "page_attach needs tabId or url." } };
+  }
+
+  let info;
+  try {
+    info = await chrome.tabs.get(payload.tabId);
+  } catch {
+    return TP_TABS.notAttached(`Tab ${payload.tabId} does not exist.`);
+  }
+
+  const gate = await readGateState();
+  const refusal = TP_PERMISSIONS.gate(info.url || info.pendingUrl || "", gate);
+  if (!refusal.allowed) return refusal.reply;
+
+  const next = TP_TABS.attach(state, [payload.tabId]);
+  await writeTabState(next);
+  return { ok: true, data: { attached: next.attached } };
+}
+
+/** Open a URL in an agent tab (reusing an attached one unless newTab). */
+async function openPageTab(payload, url) {
+  const state = await readTabState();
+  const targetUrl = String(url);
+
+  let tab = null;
+  if (payload.newTab !== true) {
+    const reusable = state.attached.find((tabId) => state.mine.includes(tabId));
+    if (reusable) {
+      try {
+        tab = await chrome.tabs.update(reusable, { url: targetUrl });
+      } catch {
+        tab = null;
+      }
+    }
+  }
+  if (!tab) {
+    tab = await chrome.tabs.create({ url: targetUrl, active: payload.active === true });
+  }
+
+  if (payload.group !== false) {
+    await ensureAgentTabGroup(tab.id);
+  }
+
+  const next = TP_TABS.attach(state, [tab.id], { mine: true });
+  await writeTabState(next);
+
+  const loaded = await waitForPageReady(tab.id, payload.waitUntil || "dom", payload.settleMs).catch(() => null);
+  return {
+    ok: true,
+    data: {
+      tabId: tab.id,
+      url: (loaded && loaded.url) || tab.url || targetUrl,
+      title: (loaded && loaded.title) || tab.title || "",
+      status: (loaded && loaded.status) || tab.status || "loading",
+      readyMs: loaded ? loaded.readyMs : 0,
+      attached: true,
+    },
+  };
+}
+
+/** Wait for a tab to be usable without a fixed sleep. */
+async function waitForPageReady(tabId, waitUntil, settleMs) {
+  const started = Date.now();
+  const budget = 30000;
+  const wantComplete = waitUntil === "load" || waitUntil === "network-idle";
+
+  while (Date.now() - started < budget) {
+    const tab = await chrome.tabs.get(tabId);
+    const ready = wantComplete ? tab.status === "complete" : tab.status !== undefined && tab.status !== "loading" ? true : false;
+    if (ready) {
+      const wait = typeof settleMs === "number" && settleMs > 0 ? Math.min(settleMs, 5000) : 150;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      const after = await chrome.tabs.get(tabId).catch(() => tab);
+      return { url: after.url || tab.url, title: after.title || tab.title, status: after.status || tab.status, readyMs: Date.now() - started };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => ({ url: "", title: "", status: "timeout" }));
+  return { url: tab.url || "", title: tab.title || "", status: tab.status || "timeout", readyMs: Date.now() - started };
+}
+
+/** Group agent tabs separately from the Gemini group. */
+async function ensureAgentTabGroup(tabId) {
+  const AGENT_GROUP_TITLE = "🤖 Timepass Agent";
+  try {
+    const existing = await chrome.tabGroups.query({ title: AGENT_GROUP_TITLE });
+    if (existing.length > 0) {
+      await chrome.tabs.group({ tabIds: [tabId], groupId: existing[0].id });
+    } else {
+      const groupId = await chrome.tabs.group({ tabIds: [tabId] });
+      await chrome.tabGroups.update(groupId, { title: AGENT_GROUP_TITLE, color: "blue", collapsed: false });
+    }
+  } catch (err) {
+    console.log("[Timepass MV3] Agent tab group error:", err);
+  }
+}
+
+// Keep the registry honest when tabs close. The listener lives in the worker so
+// it runs even while the popup/side panel are closed.
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  const state = await readTabState();
+  if (!state.attached.includes(tabId) && !state.mine.includes(tabId)) return;
+  await writeTabState(TP_TABS.detach(state, tabId));
+});
+
+// Re-enable the side panel's grant list whenever Chrome changes our grants.
+chrome.permissions.onRemoved.addListener(async () => {
+  const remembered = await readGrantedOrigins();
+  console.log("[Timepass MV3] Host grants now:", remembered.join(", ") || "(none)");
+});
