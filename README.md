@@ -341,7 +341,7 @@ any* site — read content and DOM, click, type, navigate — is checked in:
 | [`docs/adr/0004-universal-browser-agent.md`](docs/adr/0004-universal-browser-agent.md) | The decision: opt-in per-origin grants, DOM-first with `pointer`/`cdp` tiers, one warm on-demand agent per attached tab, `[ref=eN]` targeting |
 | [`docs/plans/2026-12-08-universal-site-control.md`](docs/plans/2026-12-08-universal-site-control.md) | Phases U0–U6 (~10.5 d), wire protocol (`page_*`), test matrix, definition of done |
 
-Phases U0–U5 are implemented (`browser_site_*` MCP tools, `timepass site`
-CLI commands, `site_*` dsh tools, the isolated-world page agent, and the CDP
-tier); U6 is hardening. Universal mode stays flagged off by default, so the
-Gemini path is unchanged until you turn it on.
+Phases U0–U6 are implemented (`browser_site_*` MCP tools, `timepass site` CLI
+commands, `site_*` dsh tools, the isolated-world page agent, the CDP tier,
+latency metrics and packaging). Universal mode stays flagged off by default, so
+the Gemini path is unchanged until you turn it on.
