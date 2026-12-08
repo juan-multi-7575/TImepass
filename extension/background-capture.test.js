@@ -3,17 +3,32 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('./background.js', import.meta.url), 'utf8');
+// The worker importScripts()es its decision layers; the harness must do the same
+// or the top-level wiring (tabs.onRemoved, permissions.onRemoved) would throw.
+const helperSources = {
+  'permissions.js': readFileSync(new URL('./permissions.js', import.meta.url), 'utf8'),
+  'tab-registry.js': readFileSync(new URL('./tab-registry.js', import.meta.url), 'utf8'),
+};
 function setup(failPrint = false) {
   const socket = { readyState: 1, send: vi.fn() };
   const chrome = {
-    storage: { local: { set: vi.fn(), get: vi.fn(async () => ({})) } },
-    runtime: { onMessage: { addListener: vi.fn() } },
+    storage: {
+      local: { set: vi.fn(), get: vi.fn(async () => ({})) },
+      session: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) },
+    },
+    runtime: { onMessage: { addListener: vi.fn() }, getManifest: () => ({ version: '1.1.0' }) },
+    permissions: {
+      getAll: vi.fn(async () => ({ origins: ['https://gemini.google.com/*'] })),
+      remove: vi.fn(async () => true),
+      onRemoved: { addListener: vi.fn() },
+    },
     tabs: {
       query: vi.fn(async () => [{ id: 5, url: 'https://gemini.google.com/app/kept', status: 'complete' }]),
       sendMessage: vi.fn(async () => ({ success: true, result: { html: '<html>safe</html>', warnings: ['warning'] } })),
       create: vi.fn(async () => ({ id: 6 })),
       get: vi.fn(async () => ({ id: 6, status: 'complete' })),
-      update: vi.fn(), remove: vi.fn(async () => {}), group: vi.fn(async () => 1)
+      update: vi.fn(), remove: vi.fn(async () => {}), group: vi.fn(async () => 1),
+      onRemoved: { addListener: vi.fn() }
     },
     tabGroups: { query: vi.fn(async () => [{ id: 1 }]), update: vi.fn() },
     debugger: {
@@ -22,7 +37,29 @@ function setup(failPrint = false) {
     }
   };
   const quiet = { log() {}, warn() {}, error() {}, info() {} };
-  const context = vm.createContext({ chrome, console: quiet, fetch: async () => { throw new Error('offline'); }, AbortController, setTimeout, clearTimeout, setInterval: () => 0, WebSocket: { OPEN: 1 }, URL, encodeURIComponent });
+  const context = vm.createContext({
+    chrome,
+    console: quiet,
+    fetch: async () => { throw new Error('offline'); },
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    WebSocket: { OPEN: 1 },
+    URL,
+    encodeURIComponent,
+    importScripts: (...names) => names.forEach((name) => {
+      // Helpers end with the `self.X = module.exports = {...}` idiom; give the
+      // scoped run a module stub so that shim evaluates inside the same context.
+      const helperModule = { exports: {} };
+      context.module = helperModule;
+      context.exports = helperModule.exports;
+      vm.runInContext(helperSources[name], context);
+      delete context.module;
+      delete context.exports;
+    }),
+  });
+  context.self = context;
   vm.runInContext(source + '\nglobalThis.run = handleServerMessage; globalThis.setSocket = value => { ws = value; };', context);
   context.setSocket(socket);
   return { chrome, socket, run: context.run };

@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Timepass Gemini Extension",
-  "version": "1.0.0",
-  "description": "Lightweight dedicated Chrome MV3 extension for timepass Gemini web automation",
+  "version": "1.1.0",
+  "description": "Gemini web automation plus opt-in universal site control (read, click, type, navigate) from your real Chrome session",
+  "minimum_chrome_version": "116",
   "permissions": [
     "tabs",
     "tabGroups",
@@ -10,11 +11,16 @@
     "scripting",
     "storage",
     "cookies",
-    "debugger"
+    "debugger",
+    "sidePanel",
+    "webNavigation"
   ],
   "host_permissions": [
     "https://gemini.google.com/*",
     "http://127.0.0.1:9876/*"
+  ],
+  "optional_host_permissions": [
+    "*://*/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -28,6 +34,9 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Timepass Gemini Status"
+    "default_title": "Timepass Status"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
   }
 }

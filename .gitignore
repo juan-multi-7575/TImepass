@@ -62,3 +62,6 @@ shor_algorithm_gemini.md
 # Third-party checkouts and generated analysis output
 analysis-repos/
 analysis-reports/
+
+# Packaged extension zip (built by `npm run pack:extension`)
+timepass-extension-*.zip
