@@ -108,6 +108,46 @@ describe('the gate is enforced before privileged work', () => {
   });
 });
 
+describe('importScripts modules share one global scope', () => {
+  const helpers = ['permissions.js', 'tab-registry.js', 'cdp.js', 'metrics.js'];
+
+  it('declares no duplicate top-level const/let/function names', () => {
+    // An MV3 worker's importScripts() runs classic scripts into ONE scope, so a
+    // repeated top-level name is a SyntaxError that breaks the whole worker —
+    // at load time, before any test that boots the worker in a VM would notice.
+    const owners = new Map();
+    const clashes = [];
+    for (const file of helpers) {
+      const body = read(file).replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+      const pattern = /^(?:const|let|class|function)\s+([A-Za-z_$][\w$]*)/gm;
+      for (const match of body.matchAll(pattern)) {
+        const name = match[1];
+        const previous = owners.get(name);
+        if (previous && previous !== file) clashes.push(`${name} (${previous} + ${file})`);
+        else owners.set(name, file);
+      }
+    }
+    expect(clashes).toEqual([]);
+  });
+
+  it('each helper exposes its API on self under a distinct name', () => {
+    const names = new Set();
+    for (const file of helpers) {
+      const body = read(file);
+      for (const match of body.matchAll(/self\.(TP_\w+|Timepass\w+)\s*=/g)) {
+        expect(names.has(match[1])).toBe(false);
+        names.add(match[1]);
+      }
+    }
+    expect(names.size).toBeGreaterThanOrEqual(4);
+  });
+
+  it('loads every helper the worker imports', () => {
+    const imported = [...background.match(/importScripts\(([^)]*)\)/)[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect(imported.sort()).toEqual([...helpers].sort());
+  });
+});
+
 describe('universal code carries no Gemini selectors', () => {
   it.each([
     'response-container',

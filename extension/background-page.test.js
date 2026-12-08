@@ -7,6 +7,7 @@ const helperSources = {
   'permissions.js': readFileSync(new URL('./permissions.js', import.meta.url), 'utf8'),
   'tab-registry.js': readFileSync(new URL('./tab-registry.js', import.meta.url), 'utf8'),
   'cdp.js': readFileSync(new URL('./cdp.js', import.meta.url), 'utf8'),
+  'metrics.js': readFileSync(new URL('./metrics.js', import.meta.url), 'utf8'),
 };
 
 const GEMINI_TAB = { id: 5, url: 'https://gemini.google.com/app', title: 'Gemini', status: 'complete', windowId: 1, groupId: -1, active: false };
@@ -15,11 +16,12 @@ const SITE_TAB = { id: 9, url: 'https://docs.example.com/guide', title: 'Docs', 
 /**
  * Boot background.js in a VM with a fake chrome surface.
  *
- * @param {{enabled?: boolean, granted?: string[], session?: object, tabs?: object[], allowAll?: boolean}} options
+ * @param {{enabled?: boolean, granted?: string[], session?: object, tabs?: object[], allowAll?: boolean, metrics?: object}} options
  */
 function setup(options = {}) {
   const socket = { readyState: 1, send: vi.fn(), sendRaw: null };
   const session = { agentTabs: options.session ?? { attached: [], mine: [], auto: false } };
+  if (options.metrics) session.agentMetrics = options.metrics;
   const tabs = options.tabs ?? [GEMINI_TAB, SITE_TAB];
   const grantedOrigins = options.granted ?? ['https://gemini.google.com/*'];
 
@@ -147,6 +149,22 @@ describe('page_* routing: feature flag', () => {
         budgets: { maxRefs: 300, maxNodes: 5000 },
       },
     });
+  });
+
+  it('hides latency metrics unless debug is requested', async () => {
+    const metrics = { page_read: [120, 200, 90, 110, 130] };
+    const quiet = await setup({ enabled: true, metrics }).call('page_capabilities');
+    expect(quiet.response.data.metrics).toBeUndefined();
+
+    const loud = await setup({ enabled: true, metrics }).call('page_capabilities', { debug: true });
+    expect(loud.response.data.metrics).toEqual({
+      page_read: { count: 5, p50: 120, p95: 200, max: 200 },
+    });
+  });
+
+  it('answers capabilities with an empty metrics map when nothing was sampled', async () => {
+    const reply = await setup({ enabled: true }).call('page_capabilities', { debug: true });
+    expect(reply.response.data.metrics).toEqual({});
   });
 });
 

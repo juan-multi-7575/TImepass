@@ -117,3 +117,16 @@ In DevTools → Performance, record a `site snapshot` on a 3,000-node page:
 - no single task over 50 ms attributable to the extension
 - no `getComputedStyle` calls beyond the style-read budget (check via a breakpoint)
 - no `MutationObserver` still connected 1 s after the action returns
+
+Then read the recorded series instead of eyeballing it
+(`page_capabilities` with `{ debug: true }` in an MCP session, or the bridge
+console):
+
+```
+metrics: { page_snapshot: { count: 12, p50: 240, p95: 620, max: 810 }, ... }
+```
+
+- `p95` for `page_snapshot` on ordinary pages well under the 1500 ms budget
+- `page_read` p95 under ~500 ms
+- `page_act` p95 under ~800 ms; a `cdp` action is allowed to be slower (attach/detach)
+- a series with fewer than 5 samples is not evidence — keep browsing before judging

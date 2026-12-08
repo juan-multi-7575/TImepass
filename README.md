@@ -225,7 +225,23 @@ Error (permission_required): no host permission for https://example.com
 
 Each action reports the tier it used (`dom`, `pointer`, or `cdp` for trusted
 input) and whether the page actually changed, so a click that did nothing is
-visible instead of assumed. The manual review checklist is
+visible instead of assumed.
+
+Latency is measured, not assumed: every `read`/`snapshot`/`act`/`eval`/`open` is
+timed into a bounded in-browser series (50 samples per operation, never leaves
+the browser). The series is `{count, p50, p95, max}` per operation and is only
+included in `page_capabilities` when you ask for it with `{ debug: true }`, so
+the normal answer stays small.
+
+Package the extension for a tester or the Web Store with:
+
+```bash
+npm run pack:extension     # -> timepass-extension-<version>.zip
+```
+
+The file list is derived from `manifest.json` plus everything `background.js`
+and the HTML pages reference (including programmatically injected `files:`), so a
+new helper cannot be left out. The manual review checklist is
 [`docs/testing/universal-checklist.md`](docs/testing/universal-checklist.md).
 
 ---

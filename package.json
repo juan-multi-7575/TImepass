@@ -7,6 +7,13 @@
   "bin": {
     "timepass": "dist/cli.js"
   },
+  "files": [
+    "dist",
+    "extension",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -17,7 +24,8 @@
     "lint": "eslint extension/ src/ dsh-plugin/src/",
     "dsh:scratch": "node dsh-plugin/scratch/driver.mjs",
     "dsh:scratch:fake": "node dsh-plugin/scratch/driver.mjs --fake",
-    "dsh:check": "tsc -p dsh-plugin/tsconfig.json"
+    "dsh:check": "tsc -p dsh-plugin/tsconfig.json",
+    "pack:extension": "node scripts/pack-extension.mjs"
   },
   "keywords": [
     "gemini",

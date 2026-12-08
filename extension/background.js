@@ -2,11 +2,12 @@
 
 // Universal-agent helpers. MV3 service workers may use importScripts for
 // classic scripts; both files are dependency-free decision layers.
-importScripts("permissions.js", "tab-registry.js", "cdp.js");
+importScripts("permissions.js", "tab-registry.js", "cdp.js", "metrics.js");
 
 const TP_PERMISSIONS = self.TimepassPermissions;
 const TP_TABS = self.TimepassTabRegistry;
 const TP_CDP = self.TimepassCdp;
+const TP_METRICS = self.TP_METRICS;
 
 let ws = null;
 let reconnectAttempts = 0;
@@ -1031,6 +1032,38 @@ async function writeTabState(state) {
   }
 }
 
+/** @returns {Promise<Record<string, number[]>>} The stored latency series. */
+async function readMetrics() {
+  try {
+    const stored = await chrome.storage.session.get(TP_METRICS.STORAGE_KEY);
+    const value = stored && stored[TP_METRICS.STORAGE_KEY];
+    return value && typeof value === "object" ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Record how long one page operation took.
+ *
+ * Fire-and-forget by design: a metrics write must never delay or fail the action
+ * it is measuring, so the reply is already on its way when this runs.
+ *
+ * @param {string} action - The page_* action name.
+ * @param {number} started - Date.now() before the action.
+ */
+function noteDuration(action, started) {
+  const elapsed = Date.now() - started;
+  readMetrics()
+    .then((store) => {
+      const next = TP_METRICS.record(store, action, elapsed);
+      return chrome.storage.session.set({ [TP_METRICS.STORAGE_KEY]: next });
+    })
+    .catch(() => {
+      /* metrics are diagnostics, never load-bearing */
+    });
+}
+
 /**
  * The origins the extension currently holds host permission for, as a set the
  * gate can use. chrome.permissions.getAll() also reports the required hosts,
@@ -1108,6 +1141,10 @@ async function handlePageMessage(id, action, payload) {
   if (action === "page_capabilities") {
     const gate = await readGateState();
     const state = await readTabState();
+    // Latency series are for diagnosing "why is this site slow", so they are
+    // only revealed when the operator asked for them.
+    const debug = payload && payload.debug === true;
+    const metrics = debug ? TP_METRICS.summarise(await readMetrics()) : undefined;
     replyToServer(id, true, {
       ok: true,
       data: {
@@ -1118,6 +1155,7 @@ async function handlePageMessage(id, action, payload) {
         cdpAvailable: Boolean(chrome.debugger),
         tiers: gate.enabled ? ["dom", "pointer", "cdp"] : [],
         budgets: { maxNodes: 5000, maxRefs: 300, maxChars: 20000, maxMillis: 1500 },
+        ...(metrics ? { metrics } : {}),
       },
     });
     return;
@@ -1161,7 +1199,10 @@ async function handlePageMessage(id, action, payload) {
       replyToServer(id, true, refusal.reply);
       return;
     }
-    replyToServer(id, true, await openPageTab(payload, targetUrl));
+    const started = Date.now();
+    const reply = await openPageTab(payload, targetUrl);
+    noteDuration(action, started);
+    replyToServer(id, true, reply);
     return;
   }
 
@@ -1198,12 +1239,18 @@ async function handlePageMessage(id, action, payload) {
   // 7. The explicit CDP rung: used for trusted input, closed shadow roots,
   //    dialogs and anything the DOM tier cannot reach. Attach -> run -> detach.
   if (action === "page_act" && payload && payload.strategy === "cdp") {
-    replyToServer(id, true, await runCdpAct(info, payload));
+    const started = Date.now();
+    const reply = await runCdpAct(info, payload);
+    noteDuration(action, started);
+    replyToServer(id, true, reply);
     return;
   }
 
   if (action === "page_eval") {
-    replyToServer(id, true, await runEval(info, payload));
+    const started = Date.now();
+    const reply = await runEval(info, payload);
+    noteDuration(action, started);
+    replyToServer(id, true, reply);
     return;
   }
 
@@ -1226,7 +1273,9 @@ async function handlePageMessage(id, action, payload) {
     return;
   }
 
+  const started = Date.now();
   const agentReply = await dispatchToAgent(info.id, action, payload);
+  noteDuration(action, started);
   replyToServer(id, true, agentReply);
 }
 

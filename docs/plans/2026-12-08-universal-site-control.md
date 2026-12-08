@@ -179,7 +179,7 @@ closing an attached tab is reported as `tab_not_attached` on the next action, no
 **Acceptance:** each row has a test (jsdom where possible, a scripted manual checklist
 otherwise) and a `docs/testing/universal-checklist.md` entry.
 
-### U6 — Docs, packaging, metrics (1 d)
+### U6 — Docs, packaging, metrics (1 d) — DONE
 
 | File | Change |
 |---|---|
