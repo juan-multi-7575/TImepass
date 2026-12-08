@@ -1187,16 +1187,138 @@ async function handlePageMessage(id, action, payload) {
     }
   }
 
-  // 6. The page agent (U2/U3) is not built yet. Refuse honestly rather than
-  //    answering ok:true with no data.
-  replyToServer(id, true, {
+  // 6. Hand the action to the page agent. `page_nav` cannot use the agent for
+  //    the actual navigation (the document is replaced), so it is handled first.
+  if (action === "page_nav") {
+    replyToServer(id, true, await navigatePageTab(info, payload));
+    return;
+  }
+
+  const agentReply = await dispatchToAgent(info.id, action, payload);
+  replyToServer(id, true, agentReply);
+}
+
+/** Map a page_* action to its in-page agent action. */
+const AGENT_ACTION_FOR = {
+  page_read: "agent_read",
+  page_snapshot: "agent_snapshot",
+  page_act: "agent_act",
+};
+
+/**
+ * Inject the agent into an attached tab if needed, then forward the action.
+ *
+ * The warm path is one `tabs.sendMessage` (~1-3ms); the cold path pays an
+ * `executeScript` (~10-40ms) once per tab and is what lets the agent work on
+ * an arbitrary origin without a manifest content-script entry.
+ */
+async function dispatchToAgent(tabId, action, payload) {
+  const agentAction = AGENT_ACTION_FOR[action];
+  if (!agentAction) {
+    return {
+      ok: false,
+      error: {
+        code: "not_implemented",
+        message: `${action} is not wired to the page agent yet.`,
+      },
+    };
+  }
+
+  const injected = await ensureAgentInjected(tabId);
+  if (!injected.ok) return injected;
+
+  try {
+    const reply = await chrome.tabs.sendMessage(tabId, {
+      action: agentAction,
+      payload: stripTabId(payload),
+    });
+    return reply || {
+      ok: false,
+      error: { code: "timeout", message: "The page agent returned no reply." },
+    };
+  } catch (err) {
+    // Most common cause: the document navigated between inject and dispatch,
+    // taking the agent with it. Report it as such; the caller re-snapshots.
+    return {
+      ok: false,
+      error: {
+        code: "tab_not_attached",
+        message: `The page agent is not running in tab ${tabId}: ${err.message}`,
+        hint: "The tab may have navigated or been reloaded. Open it again with browser_site_open.",
+      },
+    };
+  }
+}
+
+/** Drop transport-only fields before the payload reaches page code. */
+function stripTabId(payload) {
+  const copy = Object.assign({}, payload);
+  delete copy.tabId;
+  return copy;
+}
+
+/** Inject agent-lib.js then agent.js, unless the guard global is present. */
+async function ensureAgentInjected(tabId) {
+  const ready = await pingAgent(tabId);
+  if (ready) return { ok: true };
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: false },
+      files: ["agent-lib.js", "agent.js"],
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: "permission_required",
+        message: `Cannot inject into tab ${tabId}: ${err.message}`,
+        hint: "Grant this origin in the Timepass side panel, then retry.",
+      },
+    };
+  }
+
+  if (await pingAgent(tabId)) return { ok: true };
+  return {
     ok: false,
     error: {
-      code: "not_implemented",
-      message: `${action} needs the page agent, which ships in the next phase.`,
-      hint: "Host grants and tab attachment are ready; read/snapshot/act are not.",
+      code: "unsupported_surface",
+      message: "The page agent did not start in this tab.",
+      hint: "Restricted pages (chrome://, the Web Store, PDF viewer) cannot be scripted.",
     },
-  });
+  };
+}
+
+/** Is the agent alive in this tab? */
+async function pingAgent(tabId) {
+  try {
+    const reply = await chrome.tabs.sendMessage(tabId, { action: "agent_ping" });
+    return Boolean(reply && reply.ok);
+  } catch {
+    return false;
+  }
+}
+
+/** Navigate an attached tab, then wait for readiness without fixed sleeps. */
+async function navigatePageTab(info, payload) {
+  const kind = payload.kind || (payload.url ? "goto" : "reload");
+  try {
+    if (kind === "back") await chrome.tabs.goBack(info.id);
+    else if (kind === "forward") await chrome.tabs.goForward(info.id);
+    else if (kind === "reload") await chrome.tabs.reload(info.id);
+    else if (kind === "goto" && payload.url) await chrome.tabs.update(info.id, { url: String(payload.url) });
+    else {
+      return { ok: false, error: { code: "invalid_payload", message: "page_nav needs a url for goto." } };
+    }
+  } catch (err) {
+    return { ok: false, error: { code: "invalid_payload", message: err.message } };
+  }
+
+  const ready = await waitForPageReady(info.id, payload.waitUntil || "dom", payload.settleMs);
+  return {
+    ok: true,
+    data: { tabId: info.id, url: ready.url, title: ready.title, status: ready.status },
+  };
 }
 
 /** List tabs with attach + grant state. */

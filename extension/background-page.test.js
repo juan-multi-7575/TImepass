@@ -55,7 +55,12 @@ function setup(options = {}) {
         if (!found) throw new Error(`No tab with id: ${id}`);
         return found;
       }),
-      sendMessage: vi.fn(async () => ({ success: true })),
+      sendMessage: vi.fn(async (_tabId, message) => {
+        // The page agent answers ping with ok:true; other agent_* actions get a
+        // canned payload so routing can be asserted without a real page.
+        if (message && message.action === 'agent_ping') return { ok: true, data: {} };
+        return { ok: true, data: { routed: message && message.action } };
+      }),
       create: vi.fn(async ({ url }) => ({ id: 42, url, title: '', status: 'complete', windowId: 1, groupId: -1 })),
       update: vi.fn(async (id, props) => ({ ...(tabs.find((t) => t.id === id) || { id }), ...props })),
       remove: vi.fn(async () => {}),
@@ -64,6 +69,7 @@ function setup(options = {}) {
     },
     tabGroups: { query: vi.fn(async () => []), update: vi.fn() },
     debugger: { attach: vi.fn(), detach: vi.fn(), sendCommand: vi.fn() },
+    scripting: { executeScript: vi.fn(async () => []) },
     sidePanel: { setPanelBehavior: vi.fn(async () => {}) },
   };
 
@@ -188,21 +194,62 @@ describe('page_* routing: host grant gate', () => {
     });
   });
 
-  it('passes the gate for a granted origin and reaches the not-yet-built page agent', async () => {
-    const { call } = setup({
+  it('passes the gate for a granted origin and routes to the page agent', async () => {
+    const { call, chrome } = setup({
       enabled: true,
       granted: ['https://gemini.google.com/*', 'https://docs.example.com/*'],
       session: { attached: [9], mine: [], auto: false },
     });
     const reply = await call('page_snapshot', { tabId: 9 });
-    expect(reply.response.error.code).toBe('not_implemented');
-    expect(reply.response.error.message).toContain('page agent');
+    expect(reply.response).toMatchObject({ ok: true, data: { routed: 'agent_snapshot' } });
+    // Warm path already answered ping, so no injection was paid for.
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+  });
+
+  it('injects agent-lib.js then agent.js on the cold path', async () => {
+    const { call, chrome } = setup({
+      enabled: true,
+      granted: ['https://gemini.google.com/*', 'https://docs.example.com/*'],
+      session: { attached: [9], mine: [], auto: false },
+    });
+    // First ping fails (nothing injected), then it succeeds once injected.
+    chrome.tabs.sendMessage.mockImplementationOnce(async () => { throw new Error('no receiver'); });
+    const reply = await call('page_read', { tabId: 9 });
+    expect(reply.response).toMatchObject({ ok: true, data: { routed: 'agent_read' } });
+    expect(chrome.scripting.executeScript).toHaveBeenCalledWith({
+      target: { tabId: 9, allFrames: false },
+      files: ['agent-lib.js', 'agent.js'],
+    });
   });
 
   it('treats the required Gemini origin as granted', async () => {
     const { call } = setup({ enabled: true, session: { attached: [5], mine: [], auto: false } });
     const reply = await call('page_read', { tabId: 5 });
-    expect(reply.response.error.code).toBe('not_implemented');
+    expect(reply.response.ok).toBe(true);
+  });
+
+  it('reports an injection failure as permission_required with a hint', async () => {
+    const { call, chrome } = setup({
+      enabled: true,
+      granted: ['https://gemini.google.com/*', 'https://docs.example.com/*'],
+      session: { attached: [9], mine: [], auto: false },
+    });
+    chrome.tabs.sendMessage.mockImplementation(async () => { throw new Error('no receiver'); });
+    chrome.scripting.executeScript.mockImplementation(async () => { throw new Error('Cannot access contents of the page'); });
+    const reply = await call('page_read', { tabId: 9 });
+    expect(reply.response).toMatchObject({ ok: false, error: { code: 'permission_required' } });
+    expect(reply.response.error.hint).toContain('side panel');
+  });
+
+  it('navigates and waits for readiness without a fixed sleep', async () => {
+    const { call, chrome } = setup({
+      enabled: true,
+      granted: ['https://gemini.google.com/*', 'https://docs.example.com/*'],
+      session: { attached: [9], mine: [], auto: false },
+    });
+    const reply = await call('page_nav', { tabId: 9, kind: 'goto', url: 'https://docs.example.com/next' });
+    expect(chrome.tabs.update).toHaveBeenCalledWith(9, { url: 'https://docs.example.com/next' });
+    expect(reply.response).toMatchObject({ ok: true, data: { tabId: 9 } });
   });
 
   it('refuses an unsupported surface before asking for a grant', async () => {
