@@ -49,6 +49,7 @@ panel and grant the origin once):
   site click --selector s        Click by CSS selector instead of a ref.
   site type --ref eN <text>      Type into an element.
   site press <key>               Press a key: Enter, Tab, Escape, ArrowDown, ...
+  site nav <url>                 Navigate the attached tab (destination is gated).
   site eval <expression>         Evaluate JS in the page (isolated world).
   site tabs [attached|all|mine]  List tabs with attach and grant state.
   site attach <tabId>            Attach an existing tab.
@@ -440,6 +441,20 @@ async function main() {
           if (result.nextOffset !== null) {
             console.error(`[timepass CLI] truncated at ${result.chars}/${result.totalChars} chars; continue with --page ${result.nextOffset}`);
           }
+          break;
+        }
+
+        case 'nav': {
+          const url = rest[0];
+          if (!url) {
+            console.error('Error: site nav needs a URL.');
+            process.exit(1);
+          }
+          // The destination is gated by the worker too: a granted site cannot be
+          // used to drive an ungranted one.
+          const result = await client.nav({ url, waitUntil: 'dom' });
+          console.log(`Navigated to ${result.url} (tab ${result.tabId}, ${result.status})`);
+          if (result.title) console.log(result.title);
           break;
         }
 
