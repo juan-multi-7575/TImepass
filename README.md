@@ -273,3 +273,23 @@ fails if compiled test files ever leak into `dist/` again.
   formatting (tracked in `OVERALL-REVIEW.md`).
 - Cookie tools can only see cookies for hosts the extension has permission
   for (`gemini.google.com`).
+- Site control is currently **Gemini-only** (`docs/PLAN-v1-gemini-scope.md`).
+  Universal site control (read/click/type/navigate on arbitrary origins) is
+  designed but not implemented — see `docs/adr/0004-universal-browser-agent.md`
+  and `docs/plans/2026-12-08-universal-site-control.md`.
+
+---
+
+## Roadmap: universal site control
+
+A design (research, ADR, and a phased implementation plan) for driving *almost
+any* site — read content and DOM, click, type, navigate — is checked in:
+
+| Document | Contents |
+|---|---|
+| [`docs/research/09-universal-site-control.md`](docs/research/09-universal-site-control.md) | Hard constraints (permission gestures, single-debugger-per-tab, SW lifetime), representation benchmarks, prior art, risk table |
+| [`docs/adr/0004-universal-browser-agent.md`](docs/adr/0004-universal-browser-agent.md) | The decision: opt-in per-origin grants, DOM-first with `pointer`/`cdp` tiers, one warm on-demand agent per attached tab, `[ref=eN]` targeting |
+| [`docs/plans/2026-12-08-universal-site-control.md`](docs/plans/2026-12-08-universal-site-control.md) | Phases U0–U6 (~10.5 d), wire protocol (`page_*`), test matrix, definition of done |
+
+Nothing in those documents changes today's behaviour; universal mode is
+explicitly flagged off by default.
