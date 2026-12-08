@@ -5,6 +5,7 @@ import { BrowserDriver } from '../driver/driver.interface.js';
 import { ExtensionDriver } from '../driver/extension-driver.js';
 import { CdpDriver } from '../driver/cdp-driver.js';
 import { ComponentRegistry } from '../components/registry.js';
+import { BrowserClient } from '../browser/client.js';
 import { GeminiOptions, GeminiResponse, GeminiRichResponse, StreamChunk } from './types.js';
 
 /** Reply shape of the inject_and_send / recover_last_response actions. */
@@ -24,6 +25,7 @@ export class GeminiAdapter {
   private driver: BrowserDriver;
   private registry: ComponentRegistry;
   private defaultOptions: GeminiOptions;
+  private browserClient: BrowserClient | null = null;
 
   constructor(options: GeminiOptions = {}) {
     this.defaultOptions = {
@@ -53,6 +55,17 @@ export class GeminiAdapter {
 
   async connect(): Promise<void> {
     await this.driver.connect();
+  }
+
+  /**
+   * Typed universal-site-control client over the same bridge.
+   *
+   * Exposed as a method rather than a public field so the driver stays an
+   * implementation detail: callers get `page_*` semantics, not `executeAction`.
+   */
+  browser(): BrowserClient {
+    if (!this.browserClient) this.browserClient = new BrowserClient(this.driver);
+    return this.browserClient;
   }
 
   /**

@@ -881,6 +881,257 @@ function createTools(bridge, config) {
     presentCall: args => ({ card: 'generic', title: 'Click in Gemini page', kind: 'other', rawInput: args.selector }),
   })
 
+  // ------------------------------------------------------ universal site control --
+  //
+  // Same bridge, same driver, different action family: `page_*` rather than the
+  // Gemini component actions. Universal mode is opt-in per origin, so a refusal
+  // arrives as a typed not_implemented / permission_required reply that the
+  // model can act on instead of a mystery failure.
+
+  tools.push({
+    name: 'site_status',
+    description:
+      'Report universal site-control state: whether the feature flag is on, which origins are granted, which tabs '
+      + 'are attached to the agent, and whether the CDP tier is available. Call this first when a site_* tool is '
+      + 'refused.',
+    parameters: {},
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          report: { type: 'string', required: true, description: 'Human-readable state, already formatted.' },
+          universalEnabled: { type: 'boolean', required: true, description: 'Whether universal mode is on.' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.report }],
+    },
+    async execute(_args, exec) {
+      const data = await bridge.call('site_status', adapter => adapter.browser().capabilities(), exec.signal)
+      const lines = [
+        'universal mode: ' + (data.universalEnabled ? 'on' : 'off'),
+        'extension: v' + data.version + ', tiers: ' + ((data.tiers || []).join(', ') || '(none)'),
+        'cdp: ' + (data.cdpAvailable ? 'available' : 'unavailable'),
+        'attached tabs: ' + ((data.attachedTabs || []).join(', ') || '(none)'),
+        'granted origins: ' + ((data.grantedOrigins || []).join(', ') || '(none)'),
+      ]
+      if (!data.universalEnabled) {
+        lines.push('Enable "Universal mode" in the Timepass side panel, then grant the origin you want to drive.')
+      }
+      return { report: lines.join('\n'), universalEnabled: data.universalEnabled === true }
+    },
+    presentCall: () => ({ card: 'generic', title: 'Universal site control status', kind: 'other', rawInput: 'status' }),
+  })
+
+  tools.push({
+    name: 'site_open',
+    description:
+      'Open a URL in an agent tab and attach it, so site_read / site_snapshot / site_act may act on it. The first '
+      + 'call against a new origin is refused with permission_required until the user grants that site in the '
+      + 'Timepass side panel.',
+    parameters: {
+      url: { type: 'string', required: true, description: 'Absolute http(s) URL.' },
+      newTab: { type: 'boolean', description: 'Open a fresh tab instead of reusing the agent tab (default false).' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          tabId: { type: 'number', required: true, description: 'The attached tab id.' },
+          url: { type: 'string', required: true, description: 'The committed URL.' },
+          title: { type: 'string', required: true, description: 'The page title.' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: 'Opened ' + value.url + ' in tab ' + value.tabId + ': ' + value.title }],
+    },
+    async execute(args, exec) {
+      const url = requireText(args.url, 'url')
+      const opened = await bridge.call('site_open', adapter => adapter.browser().open({ url, newTab: args.newTab === true }), exec.signal)
+      return { tabId: opened.tabId, url: opened.url, title: opened.title || '' }
+    },
+    presentCall: args => ({ card: 'generic', title: 'Open site', kind: 'other', rawInput: args.url }),
+  })
+
+  tools.push({
+    name: 'site_read',
+    description:
+      'Read the attached tab as pruned Markdown. Cheap and high-recall: use it for "what does this page say". '
+      + 'Precise interaction needs site_snapshot instead, because only the snapshot issues refs.',
+    parameters: {
+      tabId: { type: 'number', description: 'Target tab id (default: the single attached tab).' },
+      selector: { type: 'string', description: 'CSS selector scoping the read.' },
+      maxChars: { type: 'number', description: 'Character budget (default 20000, max 100000).' },
+      offset: { type: 'number', description: 'Continuation offset from a previous truncated read.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          markdown: { type: 'string', required: true, description: 'The page content as Markdown.' },
+          url: { type: 'string', required: true, description: 'The page URL.' },
+          truncated: { type: 'boolean', required: true, description: 'Whether more content remains.' },
+          nextOffset: { type: 'number', description: 'Offset to continue from, when truncated.' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.markdown }],
+    },
+    async execute(args, exec) {
+      const result = await bridge.call('site_read', adapter => adapter.browser().read({
+        tabId: args.tabId,
+        selector: args.selector,
+        maxChars: args.maxChars,
+        offset: args.offset,
+      }), exec.signal)
+      return {
+        markdown: result.markdown,
+        url: result.url,
+        truncated: result.truncated === true,
+        nextOffset: result.nextOffset === null ? undefined : result.nextOffset,
+      }
+    },
+    presentCall: () => ({ card: 'generic', title: 'Read page', kind: 'other', rawInput: 'read' }),
+  })
+
+  tools.push({
+    name: 'site_snapshot',
+    description:
+      'Snapshot the attached tab as an indexed interactive DOM: every actionable element gets a [ref=eN] handle '
+      + 'with role, accessible name, state and value. This is the precision view for acting; refs go stale when '
+      + 'the page changes, in which case the tool fails with stale_ref and you snapshot again.',
+    parameters: {
+      tabId: { type: 'number', description: 'Target tab id.' },
+      selector: { type: 'string', description: 'Scope the snapshot to a subtree.' },
+      maxRefs: { type: 'number', description: 'Ref budget (default 300).' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          text: { type: 'string', required: true, description: 'One line per ref: [ref=eN] role "name" [state].' },
+          count: { type: 'number', required: true, description: 'Number of refs returned.' },
+          generation: { type: 'number', required: true, description: 'Snapshot generation; refs are valid for it.' },
+          url: { type: 'string', required: true, description: 'The page URL.' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const snap = await bridge.call('site_snapshot', adapter => adapter.browser().snapshot({
+        tabId: args.tabId,
+        selector: args.selector,
+        maxRefs: args.maxRefs,
+      }), exec.signal)
+      const lines = (snap.refs || []).map(ref => {
+        const state = ref.state ? ' ' + Object.entries(ref.state).map(([k, v]) => '[' + k + '=' + v + ']').join('') : ''
+        const value = ref.value ? ' value="' + ref.value + '"' : ''
+        return '[ref=' + ref.ref + '] ' + ref.role + (ref.name ? ' "' + ref.name + '"' : '') + state + value
+      })
+      const header = '# ' + snap.title + ' - ' + snap.url + ' (generation ' + snap.generation + ')'
+      return {
+        text: [header, '', lines.join('\n') || '(no interactive elements)'].join('\n'),
+        count: (snap.refs || []).length,
+        generation: snap.generation,
+        url: snap.url,
+      }
+    },
+    presentCall: () => ({ card: 'generic', title: 'Snapshot page', kind: 'other', rawInput: 'snapshot' }),
+  })
+
+  tools.push({
+    name: 'site_act',
+    description:
+      'Act on the attached tab: click, type, press, scroll, hover, focus, select or wait. Target elements by ref '
+      + 'from site_snapshot (preferred) or by CSS selector. The reply reports which tier ran (dom/pointer/cdp) and '
+      + 'whether the page changed, so a click that did nothing is visible rather than assumed.',
+    parameters: {
+      tabId: { type: 'number', description: 'Target tab id.' },
+      action: {
+        type: 'string',
+        required: true,
+        description: 'One of click, type, press, scroll, hover, focus, select, wait.',
+      },
+      ref: { type: 'string', description: 'Ref from the latest snapshot, e.g. e12.' },
+      selector: { type: 'string', description: 'CSS selector, when no ref is known.' },
+      text: { type: 'string', description: 'Text to type, or the option to select.' },
+      key: { type: 'string', description: 'Key for press: Enter, Tab, Escape, ArrowDown.' },
+      dy: { type: 'number', description: 'Scroll delta in CSS pixels.' },
+      strategy: { type: 'string', description: 'auto (default), dom, pointer or cdp (trusted input, shows a debugger banner).' },
+      timeoutMs: { type: 'number', description: 'Action budget in ms.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          summary: { type: 'string', required: true, description: 'What ran and whether the page changed.' },
+          tier: { type: 'string', required: true, description: 'Execution tier that performed the action.' },
+          changed: { type: 'boolean', required: true, description: 'Whether a DOM mutation or navigation followed.' },
+          generation: { type: 'number', required: true, description: 'Ref generation after the action.' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.summary }],
+    },
+    async execute(args, exec) {
+      const action = requireText(args.action, 'action')
+      const result = await bridge.call('site_act', adapter => adapter.browser().act({
+        tabId: args.tabId,
+        action,
+        ref: args.ref,
+        selector: args.selector,
+        text: args.text,
+        key: args.key,
+        dy: args.dy,
+        strategy: args.strategy,
+        timeoutMs: args.timeoutMs,
+      }), exec.signal)
+      const flags = [
+        result.changed ? 'page changed' : 'no observable change',
+        'tier=' + result.tier,
+        'native=' + result.native,
+      ]
+      return {
+        summary: action + ' ok on ' + result.url + ' (' + flags.join(', ') + '). Re-snapshot before the next ref-based action.',
+        tier: result.tier,
+        changed: result.changed === true,
+        generation: result.generation,
+      }
+    },
+    presentCall: args => ({ card: 'generic', title: 'Act on page', kind: 'other', rawInput: args.action + ' ' + (args.ref || args.selector || '') }),
+  })
+
+  tools.push({
+    name: 'site_tabs',
+    description:
+      'List browser tabs with attach state and whether the extension holds a host grant for each origin. Use it '
+      + 'to find a tab id to attach, or to explain why an action was refused.',
+    parameters: {
+      scope: { type: 'string', description: 'attached (default), all, or mine.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          text: { type: 'string', required: true, description: 'One line per tab.' },
+          count: { type: 'number', required: true, description: 'Number of tabs listed.' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const result = await bridge.call('site_tabs', adapter => adapter.browser().tabs({ scope: args.scope || 'attached' }), exec.signal)
+      const lines = (result.tabs || []).map(tab => {
+        const marks = [tab.attached ? 'attached' : 'detached', tab.granted ? 'granted' : 'no-grant', tab.mine ? 'agent' : 'user']
+        return '[' + tab.id + '] ' + (tab.title || tab.url) + ' - ' + tab.url + ' (' + marks.join(', ') + ')'
+      })
+      return { text: lines.join('\n') || '(no tabs)', count: lines.length }
+    },
+    presentCall: () => ({ card: 'generic', title: 'List tabs', kind: 'other', rawInput: 'tabs' }),
+  })
+
   // ------------------------------------------------- cookies (opt-in only) --
 
   if (config.enableCookieTools === true) {
