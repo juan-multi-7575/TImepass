@@ -48,6 +48,34 @@
     Timepass Gemini Extension is active. It connects to the local WebSocket server at <code>ws://127.0.0.1:9876</code> and manages Gemini tabs in the <strong>🤖 Timepass Gemini</strong> Tab Group.
   </div>
 
+  <div class="info" id="error" style="color:#fca5a5;display:none"></div>
+
+  <div class="section">
+    <div class="row">
+      <label><input type="checkbox" id="universal"> Universal site control</label>
+    </div>
+    <div class="hint">
+      Off by default. Granting sites and attaching tabs happens in the
+      <strong>side panel</strong> (the popup would close under the permission prompt).
+    </div>
+    <button id="open-panel">Open side panel</button>
+  </div>
+
+  <div class="section">
+    <div class="hint" id="caps">Reading capabilities…</div>
+  </div>
+
+  <style>
+    .section { border-top: 1px solid #1e293b; margin-top: 12px; padding-top: 10px; }
+    .row { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 6px; }
+    .hint { font-size: 10px; color: #94a3b8; line-height: 1.45; margin-bottom: 8px; }
+    button {
+      font: inherit; font-size: 11px; padding: 4px 8px; border-radius: 6px;
+      border: 1px solid #334155; background: transparent; color: #e2e8f0; cursor: pointer;
+    }
+    button:hover { border-color: #60a5fa; }
+    input[type=checkbox] { accent-color: #60a5fa; }
+  </style>
   <script>
     chrome.storage.local.get(["status"], (result) => {
       const badge = document.getElementById("badge");
@@ -61,6 +89,65 @@
       } else {
         badge.classList.remove("active");
         status.textContent = "Standby";
+      }
+    });
+
+    // lastError is stored by the worker but was never surfaced; show it.
+    chrome.storage.local.get(["lastError"], (result) => {
+      if (!result.lastError) return;
+      const node = document.getElementById("error");
+      node.style.display = "block";
+      node.textContent = result.lastError;
+    });
+
+    // The feature flag needs no user gesture, so the popup may flip it; grants
+    // and tab attachment stay in the side panel.
+    chrome.storage.local.get(["universalEnabled"], (result) => {
+      document.getElementById("universal").checked = result.universalEnabled === true;
+    });
+
+    document.getElementById("universal").addEventListener("change", async (event) => {
+      const enabled = event.target.checked;
+      await chrome.storage.local.set({ universalEnabled: enabled });
+      if (!enabled) {
+        const all = await chrome.permissions.getAll();
+        const optional = (all.origins || []).filter((pattern) => !pattern.includes("gemini.google.com"));
+        if (optional.length > 0) await chrome.permissions.remove({ origins: optional });
+      }
+      refreshCaps();
+    });
+
+    document.getElementById("open-panel").addEventListener("click", async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      try {
+        await chrome.sidePanel.open({ windowId: tab.windowId });
+      } catch {
+        // sidePanel.open needs Chrome 116+; the panel is still reachable from
+        // the side-panel picker.
+      }
+      window.close();
+    });
+
+    async function refreshCaps() {
+      const reply = await chrome.runtime.sendMessage({ type: "agent_capabilities" }).catch(() => null);
+      const node = document.getElementById("caps");
+      if (!reply || !reply.ok) {
+        node.textContent = "Capabilities unavailable (service worker starting).";
+        return;
+      }
+      const data = reply.data;
+      const grants = (data.grantedOrigins || []).filter((o) => !o.includes("gemini.google.com"));
+      node.innerHTML =
+        "v" + data.version + " · " + (data.cdpAvailable ? "CDP available" : "CDP unavailable") + "<br>" +
+        "attached tabs: " + ((data.attachedTabs || []).join(", ") || "none") + "<br>" +
+        "granted sites: " + (grants.join(", ") || "none");
+    }
+
+    refreshCaps();
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes.universalEnabled) {
+        document.getElementById("universal").checked = changes.universalEnabled.newValue === true;
+        refreshCaps();
       }
     });
   </script>

@@ -194,6 +194,40 @@ npx timepass tab-list                # list open tabs
 npx timepass tab-create https://gemini.google.com/app
 ```
 
+### 7. Drive almost any site (`site`)
+
+Universal site control lets the agent read and act on sites other than Gemini.
+It is **opt-in and off by default**: turn on *Universal site control* in the
+extension side panel and grant the origin once.
+
+```bash
+npx timepass site status                       # flag, tiers, attached tabs, grants
+npx timepass site open https://example.com     # open + attach an agent tab
+npx timepass site read                         # Markdown, paginate with --page
+npx timepass site snapshot                     # indexed DOM: [ref=e1] button "Sign in"
+npx timepass site click --ref e7               # or --selector "button.submit"
+npx timepass site type --ref e3 "hello"
+npx timepass site press Enter
+npx timepass site eval "document.title"
+npx timepass site tabs all                     # attach + grant state per tab
+npx timepass site detach
+```
+
+Refs (`e1…eN`) come from the latest snapshot and go stale when the page
+changes — the CLI then fails with `stale_ref` rather than clicking the wrong
+element. Failures are printed by code, with an origin and a hint:
+
+```
+Error (permission_required): no host permission for https://example.com
+  origin: https://example.com
+  hint: Open the Timepass side panel and click "Allow this site", then retry.
+```
+
+Each action reports the tier it used (`dom`, `pointer`, or `cdp` for trusted
+input) and whether the page actually changed, so a click that did nothing is
+visible instead of assumed. The manual review checklist is
+[`docs/testing/universal-checklist.md`](docs/testing/universal-checklist.md).
+
 ---
 
 ## MCP Server
@@ -291,5 +325,7 @@ any* site — read content and DOM, click, type, navigate — is checked in:
 | [`docs/adr/0004-universal-browser-agent.md`](docs/adr/0004-universal-browser-agent.md) | The decision: opt-in per-origin grants, DOM-first with `pointer`/`cdp` tiers, one warm on-demand agent per attached tab, `[ref=eN]` targeting |
 | [`docs/plans/2026-12-08-universal-site-control.md`](docs/plans/2026-12-08-universal-site-control.md) | Phases U0–U6 (~10.5 d), wire protocol (`page_*`), test matrix, definition of done |
 
-Nothing in those documents changes today's behaviour; universal mode is
-explicitly flagged off by default.
+Phases U0–U5 are implemented (`browser_site_*` MCP tools, `timepass site`
+CLI commands, `site_*` dsh tools, the isolated-world page agent, and the CDP
+tier); U6 is hardening. Universal mode stays flagged off by default, so the
+Gemini path is unchanged until you turn it on.
