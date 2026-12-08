@@ -3,8 +3,9 @@
 // Universal site control is opt-in per origin. The manifest declares
 // `optional_host_permissions: ["*://*/*"]`, so any http(s) origin CAN be
 // requested at runtime, but nothing is granted until the user clicks "Allow"
-// in the side panel (permissions.request() must run inside a user gesture and
-// from a foreground extension page - never from this service worker).
+// in the extension UI - the toolbar popup, or the side panel - because
+// permissions.request() must run inside a user gesture from a foreground
+// extension page, never from this service worker.
 //
 // This file is the decision layer: pure functions plus a thin bridge to
 // chrome.permissions. It answers "may the agent touch this URL?" and produces
@@ -155,7 +156,7 @@ function isAllowed(url, state = {}) {
 /**
  * Build the typed `permission_required` payload for a refusal.
  *
- * The `pattern` field is what the side panel passes to
+ * The `pattern` field is what the extension UI (popup or side panel) passes to
  * `chrome.permissions.request({origins: [pattern]})`.
  *
  * @param {string} url
@@ -172,8 +173,8 @@ function permissionRequired(url) {
       origin: origin || undefined,
       pattern: pattern || undefined,
       hint:
-        'Open the Timepass side panel and press "Allow this site", or call ' +
-        'browser_site_attach with the user present. Grants are per origin and last for this session.',
+        'Click the Timepass extension icon and press "Allow this site" (or "Allow all sites"). ' +
+        'Grants are per origin and can be revoked from chrome://extensions.',
     },
   };
 }
@@ -223,7 +224,7 @@ function gate(url, state = {}) {
 
 /**
  * The origins the universal agent needs a grant for, given a tab URL.
- * Kept separate from `gate` so the side panel can show a precise prompt.
+ * Kept separate from `gate` so the extension UI can show a precise prompt.
  *
  * @param {string} url
  * @returns {{origin: string|null, pattern: string|null}}
@@ -259,7 +260,7 @@ function notEnabled() {
     error: {
       code: 'not_implemented',
       message: 'Universal site control is disabled.',
-      hint: 'Enable it in the Timepass side panel ("Universal mode"), then grant the origin you want to drive.',
+      hint: 'Click the Timepass extension icon, tick "Universal site control", then press "Allow this site".',
     },
   };
 }

@@ -32,7 +32,7 @@ Rules that bite:
 
 - `chrome.permissions.request()` **must run inside a user gesture**, and the gesture is
   consumed by the first `await`. It must also be reachable from a foreground surface —
-  popup, side panel, options page, or a context menu/action handler — *not* from the
+  toolbar popup, side panel, options page, or a context menu/action handler — *not* from the
   service worker. Chrome ≥112 throws `This function must be called during a user gesture`
   when called from a timer, an alarm, or an `onMessage` handler.
 - Declaring `optional_host_permissions: ["*://*/*"]` is what makes it legal to later

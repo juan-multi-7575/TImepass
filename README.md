@@ -1,9 +1,21 @@
-# Timepass - Standalone Gemini Web Automation CLI & SDK
+# Timepass - drive your real Chrome from the terminal
 
-Timepass bridges local terminal execution and scripts with Google Gemini
-(`gemini.google.com`) running inside your active Chrome session. It uses a
-custom Manifest V3 Chrome extension and a local WebSocket server to achieve
-stealth control, remote logging, and browser state synchronization.
+Timepass lets a local CLI/agent drive the Chrome you are already logged into:
+open a page on almost any site, read its content as Markdown, click, type,
+navigate — plus a first-class path for Google Gemini chat
+(`gemini.google.com`) that streams answers, uploads files and captures rich
+responses.
+
+It works through two small, dependency-free pieces:
+
+- a Manifest V3 extension in your real profile (no guest browser, no bot-shaped
+  Chromium), and
+- a local WebSocket bridge (`ws://127.0.0.1:9876`) that the CLI drives.
+
+The **CLI is the main interface** — an agent runs `timepass site …` and the
+extension does the work. MCP and the dsh plugin are optional wrappers over the
+same bridge, and the extension's own UI is only needed for the one-off
+permission click.
 
 Runtime dependencies: `ws` (WebSocket bridge) and `@modelcontextprotocol/sdk`
 (MCP server). The extension itself is dependency-free vanilla JS.
@@ -12,6 +24,9 @@ Runtime dependencies: `ws` (WebSocket bridge) and `@modelcontextprotocol/sdk`
 
 ## Features
 
+- **Any site, read-only first**: `timepass site open <url>` then `timepass site read` returns the page as pruned Markdown — the fast path for "what does this page say".
+- **Act on almost any site**: `site snapshot` gives every interactive element a `[ref=eN]` handle; `site click --ref`, `type`, `press` and `nav` use it. Falls back from DOM events to real pointer input to trusted CDP input when a page needs it.
+- **Opt-in, per site**: nothing is scriptable until you grant that origin once in the extension (one click, from the CLI's own hint). The flag ships off.
 - **Stealth Automation**: Avoids Chromium guest tabs and bot detection by automating your real active Chrome profile.
 - **Streaming Responses**: `stream` prints tokens as Gemini generates them.
 - **Partial-answer labelling**: A turn that hits its observer timeout is reported with `partial: true` instead of silently looking complete.
@@ -34,17 +49,22 @@ timepass/
 ├── README.md                      # This documentation
 ├── extension/                     # Chrome MV3 Extension (load unpacked)
 │   ├── manifest.json              # Permissions narrowed to gemini.google.com + localhost bridge
-│   ├── background.js              # Service worker, WS client, tabs/cookies/uploads, watchdog
-│   ├── content.js                 # Typing, send-button discovery, response observer
+│   ├── background.js              # Service worker: WS client, page_* dispatch, tabs/cookies/uploads, watchdog
+│   ├── agent.js / agent-lib.js    # On-demand page agent: snapshot, Markdown read, act ladder
+│   ├── permissions.js             # Host-grant gate + typed refusals (pure functions)
+│   ├── tab-registry.js            # Which tabs the agent may touch
+│   ├── cdp.js                     # Pure CDP helpers for the trusted-input tier
+│   ├── content.js                 # Gemini: typing, send-button discovery, response observer
 │   └── answer-root.js             # Pure helper: which element holds the whole answer
 ├── src/
 │   ├── index.ts                   # Public API exports
-│   ├── cli.ts                     # Executable CLI program
+│   ├── cli.ts                     # Executable CLI program (main interface)
+│   ├── browser/                   # Typed page_* client: read/snapshot/act/nav/tabs/eval
 │   ├── adapter/                   # GeminiAdapter facade (ask/stream/observe/…)
 │   ├── driver/                    # ExtensionDriver (ws server) + CdpDriver (stub)
 │   ├── mcp/                       # MCP stdio server (7 tools)
 │   └── components/                # Registry + DOM helpers (public SDK surface)
-├── dsh-plugin/                    # Cordis/dsh skill + gemini_* tools over the same bridge
+├── dsh-plugin/                    # Optional: cordis/dsh tools over the same bridge
 └── docs/                          # ADRs and planning documents
 ```
 
@@ -63,9 +83,11 @@ timepass/
    - Open Chrome and navigate to `chrome://extensions/`.
    - Enable **Developer mode** (toggle in top right).
    - Click **Load unpacked** (top left) and choose the `/timepass/extension/` folder.
-   - Keep a `gemini.google.com` tab open; the extension connects to the local
-     bridge on `ws://127.0.0.1:9876` and starts working as soon as the CLI (or
-     MCP/dsh process) is running.
+   - The extension connects to the local bridge on `ws://127.0.0.1:9876` as
+     soon as the CLI is running, and reconnects on its own after a restart.
+   - A `gemini.google.com` tab is only needed for the Gemini commands; `site`
+     commands work on whatever page they are pointed at, once that site is
+     granted (see [Any site](#any-site-the-site-commands)).
 
 ---
 
@@ -93,7 +115,42 @@ and exit non-zero.
 | `--model <flash\|pro\|thinking>` | Gemini model variant (default `flash`; validated) |
 | `--new-chat` | Navigate to a fresh conversation before asking |
 | `--timeout <ms>` | Turn budget in milliseconds (default `60000`) |
+| `--ref <eN>` | Element ref from `site snapshot` (site commands) |
+| `--selector <css>` | CSS selector instead of a ref (site commands) |
+| `--chars <n>` | Character budget for `site read` (default `20000`) |
+| `--page <n>` | Continuation offset for `site read` |
+| `--new-tab` | Open in a fresh tab instead of reusing the agent tab |
 | `--help`, `-h`, `help` | Show usage |
+
+### Any site (the `site` commands)
+
+This is the part that is not Gemini-specific: the extension reads and acts on
+almost any `http(s)` page, and the CLI is how you drive it.
+
+```bash
+npx timepass site status                        # flag, tiers, attached tabs, grants
+npx timepass site open https://news.ycombinator.com
+npx timepass site read                          # the page as Markdown
+npx timepass site read --chars 4000 --page 4000 # continue a long page
+npx timepass site snapshot                      # [ref=e1] link "Hacker News", …
+npx timepass site click --ref e12               # or --selector "a.morelink"
+npx timepass site type --ref e3 "query"
+npx timepass site press Enter
+npx timepass site nav https://example.com/docs   # navigate (destination is gated too)
+npx timepass site eval "document.title"          # JS in the isolated world
+npx timepass site tabs all                       # attach + grant state per tab
+npx timepass site detach
+```
+
+`read` gets the content; `snapshot` gets the structure. Refs (`e1…eN`) come from
+the latest snapshot and go stale when the page changes — the command then fails
+with `stale_ref` instead of clicking the wrong element. Every action reports the
+tier it used (`dom`, `pointer`, or `cdp` for trusted input) and whether the page
+actually changed, so a click that did nothing is visible instead of assumed.
+
+What it does not do: solve captchas, log in for you, or script `chrome://` pages,
+the Web Store, or a raw PDF — those return a typed refusal (`blocked`,
+`login_required`, `unsupported_surface`) rather than a retry loop.
 
 ### 1. Send Prompts
 - **Stream Response** (real-time token output):
@@ -194,56 +251,6 @@ npx timepass tab-list                # list open tabs
 npx timepass tab-create https://gemini.google.com/app
 ```
 
-### 7. Drive almost any site (`site`)
-
-Universal site control lets the agent read and act on sites other than Gemini.
-It is **opt-in and off by default**: turn on *Universal site control* in the
-extension side panel and grant the origin once.
-
-```bash
-npx timepass site status                       # flag, tiers, attached tabs, grants
-npx timepass site open https://example.com     # open + attach an agent tab
-npx timepass site read                         # Markdown, paginate with --page
-npx timepass site snapshot                     # indexed DOM: [ref=e1] button "Sign in"
-npx timepass site click --ref e7               # or --selector "button.submit"
-npx timepass site type --ref e3 "hello"
-npx timepass site press Enter
-npx timepass site eval "document.title"
-npx timepass site tabs all                     # attach + grant state per tab
-npx timepass site detach
-```
-
-Refs (`e1…eN`) come from the latest snapshot and go stale when the page
-changes — the CLI then fails with `stale_ref` rather than clicking the wrong
-element. Failures are printed by code, with an origin and a hint:
-
-```
-Error (permission_required): no host permission for https://example.com
-  origin: https://example.com
-  hint: Open the Timepass side panel and click "Allow this site", then retry.
-```
-
-Each action reports the tier it used (`dom`, `pointer`, or `cdp` for trusted
-input) and whether the page actually changed, so a click that did nothing is
-visible instead of assumed.
-
-Latency is measured, not assumed: every `read`/`snapshot`/`act`/`eval`/`open` is
-timed into a bounded in-browser series (50 samples per operation, never leaves
-the browser). The series is `{count, p50, p95, max}` per operation and is only
-included in `page_capabilities` when you ask for it with `{ debug: true }`, so
-the normal answer stays small.
-
-Package the extension for a tester or the Web Store with:
-
-```bash
-npm run pack:extension     # -> timepass-extension-<version>.zip
-```
-
-The file list is derived from `manifest.json` plus everything `background.js`
-and the HTML pages reference (including programmatically injected `files:`), so a
-new helper cannot be left out. The manual review checklist is
-[`docs/testing/universal-checklist.md`](docs/testing/universal-checklist.md).
-
 ---
 
 ## MCP Server
@@ -252,13 +259,17 @@ new helper cannot be left out. The manual review checklist is
 npx tsx src/mcp/index.ts   # stdio transport; register in your MCP client
 ```
 
+*Optional.* Use it if your agent speaks MCP instead of running the CLI.
+
 Tools: `browser_ask`, `browser_observe` (waits for the current response to
 finish, without typing), `browser_dom_snapshot` (honours `maxDepth`),
 `browser_capture_response` (rich formats), `browser_screenshot` (full data URL), `browser_navigate` (reuses the open
 Gemini tab), `browser_tabs`, `browser_history`.
 
-The MCP server keeps running even when the extension has not connected yet
-and logs a clear notice; tools start working the moment it connects.
+Site tools ride the same server: `browser_site_open/read/snapshot/act/nav/tabs/
+attach/detach/eval/net/console` (see `src/mcp/tools.ts`). The MCP server keeps
+running even when the extension has not connected yet and logs a clear notice;
+tools start working the moment it connects.
 
 ---
 
@@ -285,9 +296,9 @@ refused (with a log line saying so).
 
 ---
 
-## dsh-plugin
+## dsh-plugin (optional)
 
-`dsh-plugin/` exposes the same bridge as `gemini_*` tools for the dsh/Cordis
+*A side option, not the main path.* `dsh-plugin/` exposes the same bridge as `gemini_*` tools for the dsh/Cordis
 harness, with a lazy shared connection, pure unit-tested helpers, and opt-in
 cookie tools (`enableCookieTools: false` by default). Its ask timeout default
 (120s) is honoured end-to-end: the driver waits for the configured budget plus
@@ -322,18 +333,23 @@ fails if compiled test files ever leak into `dist/` again.
 - `simulateTyping` uses plain-text insertion; rich-text/IME prompts may lose
   formatting (tracked in `OVERALL-REVIEW.md`).
 - Cookie tools can only see cookies for hosts the extension has permission
-  for (`gemini.google.com`).
-- Site control is currently **Gemini-only** (`docs/PLAN-v1-gemini-scope.md`).
-  Universal site control (read/click/type/navigate on arbitrary origins) is
-  designed but not implemented — see `docs/adr/0004-universal-browser-agent.md`
-  and `docs/plans/2026-12-08-universal-site-control.md`.
+  for (`gemini.google.com`, plus any site you granted).
+- Site control needs a one-time per-origin grant, and the permission prompt can
+  only be shown from the extension's own UI (popup or panel) — Chrome does not
+  allow the CLI to trigger it. `site status` prints exactly which origin is
+  missing and the button to press.
+- Drives one tab per action; there is no multi-tab orchestration yet.
+- Auth walls, captchas and cross-origin iframes are reported (`login_required`,
+  `blocked`, a `gap:` line) rather than worked around.
+- `page_net` / `page_console` return an honest empty list: network and console
+  capture need the debugger held open, which this design avoids.
 
 ---
 
-## Roadmap: universal site control
+## Design docs: universal site control
 
-A design (research, ADR, and a phased implementation plan) for driving *almost
-any* site — read content and DOM, click, type, navigate — is checked in:
+The design (research, ADR and phased plan) behind the `site` commands. Phases
+U0–U6 are implemented; universal mode stays flagged off by default:
 
 | Document | Contents |
 |---|---|
@@ -341,7 +357,12 @@ any* site — read content and DOM, click, type, navigate — is checked in:
 | [`docs/adr/0004-universal-browser-agent.md`](docs/adr/0004-universal-browser-agent.md) | The decision: opt-in per-origin grants, DOM-first with `pointer`/`cdp` tiers, one warm on-demand agent per attached tab, `[ref=eN]` targeting |
 | [`docs/plans/2026-12-08-universal-site-control.md`](docs/plans/2026-12-08-universal-site-control.md) | Phases U0–U6 (~10.5 d), wire protocol (`page_*`), test matrix, definition of done |
 
-Phases U0–U6 are implemented (`browser_site_*` MCP tools, `timepass site` CLI
-commands, `site_*` dsh tools, the isolated-world page agent, the CDP tier,
-latency metrics and packaging). Universal mode stays flagged off by default, so
-the Gemini path is unchanged until you turn it on.
+What shipped: the isolated-world page agent (`agent.js`, `agent-lib.js`), the
+host-grant gate (`permissions.js`), the attached-tab registry
+(`tab-registry.js`), the CDP tier (`cdp.js`), typed `page_*` routing in
+`background.js`, the `timepass site` CLI, `browser_site_*` MCP tools, optional
+`site_*` dsh tools, latency metrics, and `npm run pack:extension`.
+
+The manual check-list (real permission prompts, canvas pages, iframes, CSP,
+debugger conflicts) is
+[`docs/testing/universal-checklist.md`](docs/testing/universal-checklist.md).

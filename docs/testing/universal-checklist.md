@@ -8,25 +8,36 @@ jsdom cannot: real layout, real CSP, real Chrome permission prompts.
 Setup: `chrome://extensions` → Developer mode → **Load unpacked** → `timepass/extension`.
 Start the bridge with `node dist/cli.js site status` (or an MCP server) in a terminal.
 
+The CLI is the interface under test; the popup and the side panel are only there
+for the one-time grant click and for inspection, so every row below is phrased
+as a command wherever a command exists.
+
 ## 1. Fresh profile, feature flag off
 
 | Step | Expect |
 |---|---|
 | `timepass site status` | `universal mode: off`, tiers `(none)`, only `https://gemini.google.com` granted |
-| `timepass site read` | `Error (not_implemented)` with the side-panel hint |
+| `timepass site read` | `Error (not_implemented)` with the popup hint |
 | `timepass ask "hi"` | unchanged Gemini behaviour, no warning about site control |
 
 ## 2. Grant flow
 
+The green path is the CLI, and the only click in it is a grant from the toolbar popup:
+
 | Step | Expect |
 |---|---|
-| Open the side panel → toggle **Universal site control** | stored flag flips; grants list empty |
-| Visit `https://example.com`, click **Allow this site** | Chrome prompt appears *once*, then the origin is listed |
-| Prompt **Block** instead | inline message, no nagging, origin not listed |
-| Close and re-open the side panel | toggle and grant list survive |
-| `chrome://extensions` → revoke the site | next `site read` returns `permission_required` |
-| Click **Allow all sites** | single wildcard prompt; `site status` lists both origins |
-| Turn **Universal site control** off | stray grants are revoked; `site_*` answers `not_implemented` again |
+| `timepass site open https://example.com` with nothing granted | `Error (permission_required)` naming the origin and "extension icon → Allow this site" |
+| Focus the example.com tab, click the toolbar icon, click **Allow this site** | Chrome prompt appears *once*, then the popup reports the grant |
+| Re-run the same `site open` | works; no second prompt |
+| Prompt **Block** instead | popup says Chrome declined; the CLI keeps returning `permission_required`, no nagging |
+| `chrome://extensions` → revoke the site | next `site read` returns `permission_required` again |
+| Click **Allow all sites** | single wildcard prompt; `site status` shows the origin |
+| Turn **Universal site control** off in the popup | stray grants are revoked; `site_*` answers `not_implemented` again |
+| Open the side panel (optional) | toggle, grant list and tab list agree with the popup |
+
+The side panel is not needed for any of the above; it exists for the durable
+tab list and log while you switch tabs. Its grant buttons must behave the same
+if used instead (same one-prompt-per-origin rule).
 
 ## 3. Read / snapshot fidelity
 
@@ -66,7 +77,7 @@ an infinite-scroll list, and one page behind Cloudflare.
 | Step | Expect |
 |---|---|
 | `site tabs all` | every tab listed with `attached`/`no-grant` marks |
-| `site attach <id>` then `site read` | reads that tab |
+| `timepass site attach <id>` then `site read` | reads that tab |
 | `site detach` | attached list empties; actions now `tab_not_attached` |
 | `site open <url>` twice | second call reuses the agent tab, no tab pile-up |
 | `site open --new-tab` | a second tab, both attached, both in the 🤖 Timepass Agent group |

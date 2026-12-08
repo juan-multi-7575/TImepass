@@ -1,6 +1,6 @@
 # ADR 0004: Universal Browser Agent (DOM-first, CDP-optional, on-demand injection)
 
-- **Status:** Proposed
+- **Status:** Accepted (implemented in phases U0–U6; universal mode ships flagged off)
 - **Date:** 2026-12-08
 - **Supersedes scope of:** `docs/PLAN-v1-gemini-scope.md` §1 ("Control scope TODAY = Gemini only")
 - **Related:** ADR-0001 (dual driver), ADR-0002 (registry + tab group), ADR-0003 (stealth tiers),
@@ -8,8 +8,8 @@
 
 ## Context
 
-timepass currently injects exactly one content script, for `https://gemini.google.com/*`,
-and every adapter action is Gemini-shaped (`inject_and_send`, `response-container`,
+At the time of this decision timepass injected exactly one content script, for
+`https://gemini.google.com/*`, and every adapter action was Gemini-shaped (`inject_and_send`, `response-container`,
 `rich-textarea`). The product goal has widened: agents should be able to **open almost any
 site, read its content and DOM, click, type and navigate**, quickly, and without breaking
 pages or fighting other extensions.
@@ -42,15 +42,19 @@ Adopt a **universal browser agent** layered on the existing bridge, with four de
 - `gemini.google.com` stays a **required** host, so existing behaviour and the install-time
   contract are unchanged.
 - Every other origin is granted at first use: the service worker returns a typed
-  `permission_required` error carrying the origin, and the **popup / side panel** performs
+  `permission_required` error carrying the origin, and the **toolbar popup** performs
   `permissions.request({origins: [pattern]})` inside the click handler (no `await` before it).
-  On grant, the popup messages the service worker, which does the work — the popup may have
-  closed.
-- The side panel is the durable grant surface: `"permissions": ["sidePanel"]` plus
-  `"side_panel": {"default_path": "sidepanel.html"}` in the manifest (Chrome 114+). It is an
-  extension page, so it has the full `chrome.*` surface, stays open across tab switches, and
-  does not vanish under the permission prompt the way the popup does. `sidePanel.open()`
-  itself needs a gesture, so it is wired to the existing toolbar `action` — not to `alarms`.
+  The origin is read when the popup opens, so the gesture is not spent on `tabs.query()`.
+  On grant the popup writes the flag to `storage.local` and the service worker does the work
+  — the popup may have closed by then.
+- The popup is the primary grant surface because that is the one click a CLI user already
+  knows how to make: the CLI's `permission_required` failure names the icon and the button.
+  The **side panel** (`"permissions": ["sidePanel"]` + `"side_panel": {"default_path":
+  "sidepanel.html"}`, Chrome 114+) stays available as the durable surface — it keeps the
+  grant list, the tab attach/detach list and a running log while you switch tabs, and it does
+  not vanish under the prompt. It is an *optional* view, not a required step: nothing in the
+  CLI workflow needs it. `sidePanel.open()` itself needs a gesture, so it is wired to the
+  popup, never to `alarms`.
 - Granted origins are mirrored to `chrome.storage.session` (not `local`) so the set never
   outlives the browser session, plus a `chrome.permissions.onRemoved` listener to keep it
   honest.

@@ -55,14 +55,26 @@
       <label><input type="checkbox" id="universal"> Universal site control</label>
     </div>
     <div class="hint">
-      Off by default. Granting sites and attaching tabs happens in the
-      <strong>side panel</strong> (the popup would close under the permission prompt).
+      Off by default. Granting a site is a one-off click on this button while the
+      tab you want to drive is focused — then the CLI can drive it.
     </div>
-    <button id="open-panel">Open side panel</button>
+    <div class="row">
+      <button id="grant-site" class="primary">Allow this site</button>
+      <button id="grant-all">Allow all sites</button>
+    </div>
+    <div class="hint" id="grant-result"></div>
   </div>
 
   <div class="section">
     <div class="hint" id="caps">Reading capabilities…</div>
+  </div>
+
+  <div class="section">
+    <div class="hint">
+      Tab attach/detach and the running log live in the
+      <button id="open-panel" class="link">side panel</button>; nothing in the
+      CLI workflow needs it.
+    </div>
   </div>
 
   <style>
@@ -74,6 +86,8 @@
       border: 1px solid #334155; background: transparent; color: #e2e8f0; cursor: pointer;
     }
     button:hover { border-color: #60a5fa; }
+    button.primary { border-color: #3b82f6; color: #bfdbfe; }
+    button.link { border: none; padding: 0; color: #60a5fa; text-decoration: underline; }
     input[type=checkbox] { accent-color: #60a5fa; }
   </style>
   <script>
@@ -115,6 +129,52 @@
         if (optional.length > 0) await chrome.permissions.remove({ origins: optional });
       }
       refreshCaps();
+    });
+
+    // Chrome only shows the permission prompt for a request made inside a user
+    // gesture on a foreground extension page. This popup IS that page, so the
+    // grant happens here — the agent then drives everything from the CLI.
+    async function grant(patterns) {
+      const result = document.getElementById("grant-result");
+      result.textContent = "Waiting for Chrome…";
+      // First await-free call: the click gesture must still be live.
+      const granted = await chrome.permissions.request({ origins: patterns });
+      if (!granted) {
+        result.textContent = "Chrome declined. Press the button again to retry.";
+        return;
+      }
+      await chrome.storage.local.set({
+        universalEnabled: true,
+        ...(patterns.includes("*://*/*") ? { allowAllSites: true } : {}),
+      });
+      document.getElementById("universal").checked = true;
+      result.textContent = patterns.includes("*://*/*")
+        ? "Granted every site. The CLI can now open and read any http(s) page."
+        : "Granted " + patterns[0] + ". You can close this popup.";
+      refreshCaps();
+    }
+
+    // The active tab's origin is read when the popup opens, not inside the click
+    // handler: chrome.permissions.request() must be the first thing the handler
+    // awaits, or the user gesture is spent on tabs.query() and Chrome refuses.
+    let activeOrigin = "";
+    chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+      const url = tab && tab.url ? tab.url : "";
+      const match = url.match(/^(https?:\/\/[^/]+)/);
+      activeOrigin = match ? match[1] + "/*" : "";
+    });
+
+    document.getElementById("grant-site").addEventListener("click", async () => {
+      if (!activeOrigin) {
+        document.getElementById("grant-result").textContent =
+          "This tab has no grantable http(s) origin.";
+        return;
+      }
+      await grant([activeOrigin]);
+    });
+
+    document.getElementById("grant-all").addEventListener("click", async () => {
+      await grant(["*://*/*"]);
     });
 
     document.getElementById("open-panel").addEventListener("click", async () => {

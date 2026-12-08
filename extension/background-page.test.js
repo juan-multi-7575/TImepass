@@ -271,7 +271,7 @@ describe('page_* routing: host grant gate', () => {
     chrome.scripting.executeScript.mockImplementation(async () => { throw new Error('Cannot access contents of the page'); });
     const reply = await call('page_read', { tabId: 9 });
     expect(reply.response).toMatchObject({ ok: false, error: { code: 'permission_required' } });
-    expect(reply.response.error.hint).toContain('side panel');
+    expect(reply.response.error.hint).toMatch(/extension icon|grant/i);
   });
 
   it('navigates and waits for readiness without a fixed sleep', async () => {

@@ -31,7 +31,7 @@ function pageTools() {
     {
       name: 'browser_site_open',
       description:
-        'Open a URL in an agent tab (attaches it). Universal mode is opt-in per origin: the first call against a new site returns permission_required and the user must grant it from the Timepass side panel.',
+        'Open a URL in an agent tab (attaches it). Universal mode is opt-in per origin: the first call against a new site returns permission_required and the user must grant it from the Timepass toolbar popup ("Allow this site").',
       inputSchema: {
         type: 'object',
         properties: {

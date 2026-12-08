@@ -1589,7 +1589,7 @@ async function ensureAgentInjected(tabId) {
       error: {
         code: "permission_required",
         message: `Cannot inject into tab ${tabId}: ${err.message}`,
-        hint: "Grant this origin in the Timepass side panel, then retry.",
+        hint: "Click the Timepass extension icon -> \"Allow this site\" for this origin, then retry.",
       },
     };
   }

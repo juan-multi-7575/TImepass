@@ -916,7 +916,7 @@ function createTools(bridge, config) {
         'granted origins: ' + ((data.grantedOrigins || []).join(', ') || '(none)'),
       ]
       if (!data.universalEnabled) {
-        lines.push('Enable "Universal mode" in the Timepass side panel, then grant the origin you want to drive.')
+        lines.push('Click the Timepass extension icon, tick "Universal site control", then "Allow this site".')
       }
       return { report: lines.join('\n'), universalEnabled: data.universalEnabled === true }
     },
@@ -927,8 +927,8 @@ function createTools(bridge, config) {
     name: 'site_open',
     description:
       'Open a URL in an agent tab and attach it, so site_read / site_snapshot / site_act may act on it. The first '
-      + 'call against a new origin is refused with permission_required until the user grants that site in the '
-      + 'Timepass side panel.',
+      + 'call against a new origin is refused with permission_required until the user clicks the Timepass '
+      + 'extension icon and grants that site.',
     parameters: {
       url: { type: 'string', required: true, description: 'Absolute http(s) URL.' },
       newTab: { type: 'boolean', description: 'Open a fresh tab instead of reusing the agent tab (default false).' },

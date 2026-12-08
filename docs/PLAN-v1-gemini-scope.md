@@ -1,5 +1,12 @@
 # Timepass V1 Plan — Gemini-Only Control Scope
 
+> **Superseded in scope.** This document describes V1, where action dispatch was
+> Gemini-scoped. The general case now ships: any granted `http(s)` site can be
+> opened, read and driven through `timepass site …` (see the README section
+> "Any site", `docs/adr/0004-universal-browser-agent.md` and
+> `docs/plans/2026-12-08-universal-site-control.md`). The Gemini-only statements
+> below are kept as the historical V1 contract.
+
 > Source idea: `Documents/Obsidian Vault/AI Research/timepass/my idea of timepass- a web browser automation.md`
 > Component spec: `Documents/Obsidian Vault/AI Research/timepass/GEMINI.md`
 > Current project: `my-opencli/timepass/`

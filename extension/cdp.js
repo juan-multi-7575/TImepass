@@ -61,7 +61,7 @@ function classifyDebuggerError(message) {
     return {
       code: 'permission_required',
       message: text,
-      hint: 'Grant this origin in the Timepass side panel first.',
+      hint: 'Grant this origin first: click the Timepass extension icon, then "Allow this site".',
     };
   }
   if (/No tab with given id|No tab with id/i.test(text)) {

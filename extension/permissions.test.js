@@ -91,7 +91,10 @@ describe('isAllowed / gate', () => {
       ok: false,
       error: { code: 'permission_required', origin: 'https://b.test', pattern: 'https://b.test/*' },
     });
-    expect(result.reply.error.hint).toContain('side panel');
+    // The hint must name a surface the user actually has in front of them: the
+    // toolbar popup, which is where the one-click grant lives.
+    expect(result.reply.error.hint).toContain('extension icon');
+    expect(result.reply.error.hint).toContain('Allow this site');
   });
 
   it('refuses an unsupported surface before asking for a grant', () => {
@@ -100,7 +103,7 @@ describe('isAllowed / gate', () => {
     expect(result.reply.error.code).toBe('unsupported_surface');
   });
 
-  it('exposes the grant target for the side panel prompt', () => {
+  it('exposes the grant target for the extension UI prompt', () => {
     expect(grantTargetFor('https://b.test/x')).toEqual({ origin: 'https://b.test', pattern: 'https://b.test/*' });
   });
 
