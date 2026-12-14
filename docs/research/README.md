@@ -9,6 +9,7 @@
 | 03-selector-strategies.md | DOM selector priority | Role > Label > Text > CSS (Playwright pattern) |
 | 04-mutation-observer.md | MutationObserver patterns | Throttle to 10/sec, disconnect when done |
 | 05-extension-performance.md | Extension CPU optimization | Rate limit logs, exponential backoff, throttle observers |
+| 09-universal-site-control.md | Universal site control (any origin) | Optional per-origin grants, DOM-first tiers, `[ref=eN]`, budgets — see ADR-0004 |
 
 ## Key Architecture Decisions
 

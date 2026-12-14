@@ -42,6 +42,7 @@ module.exports = [
         document: 'readonly',
         window: 'readonly',
         WebSocket: 'readonly',
+        importScripts: 'readonly',
         fetch: 'readonly',
         AbortController: 'readonly',
         atob: 'readonly',

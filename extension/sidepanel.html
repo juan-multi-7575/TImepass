@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Timepass</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header>
+    <h1>Timepass</h1>
+    <span id="version" class="muted"></span>
+  </header>
+
+  <section id="connection" class="card">
+    <div class="row">
+      <span id="bridge-badge" class="badge"></span>
+      <span id="bridge-status">Checking bridge…</span>
+    </div>
+    <div id="bridge-error" class="error hidden"></div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <label class="switch">
+        <input type="checkbox" id="universal-toggle">
+        <span>Universal site control</span>
+      </label>
+    </div>
+    <p class="muted small">
+      Off by default. When off, only Gemini is automated and every
+      <code>browser_site_*</code> tool answers <code>not_implemented</code>.
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>Access</h2>
+    <div class="row">
+      <button id="grant-site" class="primary">Allow this site</button>
+      <button id="grant-all">Allow all sites</button>
+    </div>
+    <p class="muted small">
+      Grants are per host and last for this browser session. Chrome asks you to
+      confirm each one; nothing is granted at install time.
+    </p>
+    <div id="grant-result" class="error hidden"></div>
+    <ul id="granted-list" class="list"></ul>
+  </section>
+
+  <section class="card">
+    <h2>Attached tabs</h2>
+    <div class="row">
+      <button id="refresh-tabs">Refresh</button>
+      <button id="detach-all">Detach all</button>
+    </div>
+    <ul id="tab-list" class="list"></ul>
+    <p class="muted small">
+      The agent can only act on attached tabs, plus tabs it opened itself.
+    </p>
+  </section>
+
+  <script src="permissions.js"></script>
+  <script src="panel.js"></script>
+</body>
+</html>
